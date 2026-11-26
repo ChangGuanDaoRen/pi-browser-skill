@@ -1,0 +1,11 @@
+{
+  "name": "edge-debug",
+  "label": "Edge debug browser",
+  "browser_exe": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "source_user_data": "",
+  "sync_login_state": false,
+  "cdp_port": 9225,
+  "pac_port": 8767,
+  "pac_url": "http://127.0.0.1:8767/proxy.pac",
+  "proxy_server": "127.0.0.1:17890"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "chrome-debug",
+  "label": "Chrome debug browser",
+  "browser_exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "source_user_data": "",
+  "sync_login_state": false,
+  "cdp_port": 9235,
+  "pac_port": 8767,
+  "pac_url": "http://127.0.0.1:8767/proxy.pac",
+  "proxy_server": "127.0.0.1:17890"
+}

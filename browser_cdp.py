@@ -1,0 +1,518 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""browser_cdp — 零外部框架的 CDP 小工具（只依赖 websocket-client）。
+
+为什么不用 Playwright：本机沙箱禁命名管道，Playwright 起子进程直接
+`PermissionError: [WinError 5]`；而裸 WebSocket + Runtime.evaluate 足够干完
+「导航 / 读页面 / 页面内取字节 / 浏览器原生下载」这四件事。
+
+前置：一个带 --remote-debugging-port 的 Chrome/Edge。当前自包含实例由
+本目录的 `启动调试浏览器-Edge.vbs`（9225）或 `启动调试浏览器-Chrome.vbs`（9235）启动；
+旧 9223 套件已退役，`--endpoint` 仍可指向任意调试端口；
+Chrome 136 起默认 user-data-dir 不允许开调试端口，所以实例必须是非默认 profile。
+
+用法（全部命令失败时 exit 2，成功 exit 0）：
+  browser_cdp.py doctor                          # 探活：CDP / 代理端口 / 直连外网
+  browser_cdp.py tabs                            # 列目标页
+  browser_cdp.py nav <url>                       # 新开标签导航，打印 targetId
+  browser_cdp.py nav <url> --tab <targetId>      # 复用已有标签
+  browser_cdp.py eval <expr> [--tab <id>]        # 页面内求值（awaitPromise）
+  browser_cdp.py eval --file a.js [--tab <id>]
+  browser_cdp.py fetch <url> --out a.pdf [--tab <id>]     # 页面内 fetch 取字节
+  browser_cdp.py harvest <url> --out-dir <dir> [--name a.pdf] [--tab <id>]
+                                                 # 先设下载目录再真导航（必要时 <a download>）
+  browser_cdp.py check <file> [...]              # 校验 %PDF 头 / %%EOF 尾 / MD5
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.request
+
+DEFAULT_ENDPOINT = "http://127.0.0.1:9225"
+PROXY_PORT = 17890  # browser-go unified port (was 7890 in the legacy suite)
+
+# Windows 控制台默认 cp936，被 dsh 以 UTF-8 解码会乱码；统一改成 UTF-8 输出
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 基础工具
+
+def _json_out(rec: dict) -> None:
+    print(json.dumps(rec, ensure_ascii=False), flush=True)
+
+
+def _no_proxy_opener():
+    # 本机 HTTP_PROXY 常被注入（曾见 127.0.0.1:6079），不清空会把本地请求也转给代理
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_json(endpoint: str, path: str, timeout: float = 6.0) -> dict:
+    url = endpoint.rstrip("/") + path
+    with _no_proxy_opener().open(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def tcp_ok(host: str, port: int, timeout: float = 4.0) -> tuple[bool, str]:
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError as e:
+        return False, f"dns fail: {e}"
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        return True, ip
+    except OSError as e:
+        return False, f"{ip} {type(e).__name__}: {e}"
+    finally:
+        s.close()
+
+
+def proxy_connect_ok(host: str, port: int, proxy_port: int = PROXY_PORT,
+                     timeout: float = 8.0) -> tuple[bool, str]:
+    """用 HTTP CONNECT 验证「代理能不能把流量带出去」，不下载任何正文。"""
+    try:
+        s = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+    except OSError as e:
+        return False, f"proxy {proxy_port} unreachable: {e}"
+    try:
+        req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+        s.sendall(req.encode())
+        buf = s.recv(64).decode("latin-1", "replace")
+        if "200" in buf.split("\r\n")[0]:
+            return True, buf.split("\r\n")[0].strip()
+        return False, buf.split("\r\n")[0].strip() or "no response"
+    except OSError as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- CDP 客户端
+
+class CDP:
+    def __init__(self, ws_url: str, max_size: int = 512 * 1024 * 1024):
+        import websocket  # 延迟导入：没装时给出可读报错
+        self.ws = websocket.create_connection(
+            ws_url, timeout=30, suppress_origin=True, max_size=max_size)
+        self.n = 0
+
+    def call(self, method: str, params: dict | None = None,
+             session: str | None = None, timeout: float = 90) -> dict:
+        self.n += 1
+        mid = self.n
+        msg = {"id": mid, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        self.ws.send(json.dumps(msg))
+        import websocket
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.ws.settimeout(min(3, max(0.4, end - time.time())))
+                raw = self.ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            if not raw:
+                continue
+            d = json.loads(raw)
+            if d.get("id") == mid:
+                if "error" in d:
+                    return {"__err__": d["error"]}
+                return d.get("result", {})
+        return {"__err__": f"timeout {method}"}
+
+    def js(self, sid: str, expr: str, timeout: float = 60):
+        r = self.call("Runtime.evaluate",
+                      {"expression": expr, "awaitPromise": True, "returnByValue": True},
+                      sid, timeout)
+        if "__err__" in r:
+            return None
+        return r.get("result", {}).get("value")
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def open_session(endpoint: str, target_id: str | None, create: bool):
+    """返回 (cdp, session_id, target_id, created)。create=False 时复用已有页。"""
+    ver = http_json(endpoint, "/json/version")
+    cdp = CDP(ver["webSocketDebuggerUrl"])
+    created = False
+    if not target_id:
+        if create:
+            target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+            created = True
+        else:
+            pages = [t for t in http_json(endpoint, "/json/list") if t.get("type") == "page"]
+            if not pages:
+                target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+                created = True
+            else:
+                target_id = pages[0]["id"]
+    sid = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+    cdp.call("Page.enable", {}, sid)
+    cdp.call("Runtime.enable", {}, sid)
+    return cdp, sid, target_id, created
+
+
+def close_session(cdp: CDP, target_id: str, created: bool, keep: bool = False) -> None:
+    # keep=True：把标签留在那里，供后续 --tab 复用（分步干活时用）
+    if created and not keep:
+        try:
+            cdp.call("Target.closeTarget", {"targetId": target_id}, timeout=10)
+        except Exception:
+            pass
+    cdp.close()
+
+
+def wait_ready(cdp: CDP, sid: str, timeout: float = 45) -> str:
+    end = time.time() + timeout
+    while time.time() < end:
+        v = cdp.js(sid, "document.readyState", timeout=8)
+        if v in ("interactive", "complete"):
+            return v
+        time.sleep(0.5)
+    return "timeout"
+
+
+# ---------------------------------------------------------------- 子命令
+
+def cmd_doctor(args) -> int:
+    rec = {"endpoint": args.endpoint}
+    try:
+        ver = http_json(args.endpoint, "/json/version", timeout=5)
+        rec["cdp"] = "up"
+        rec["browser"] = ver.get("Browser")
+        try:
+            pages = [t for t in http_json(args.endpoint, "/json/list") if t.get("type") == "page"]
+            rec["pages"] = len(pages)
+        except Exception:
+            rec["pages"] = None
+    except Exception as e:
+        rec["cdp"] = "down"
+        rec["cdp_err"] = f"{type(e).__name__}: {e}"
+    okpx, infopx = tcp_ok("127.0.0.1", PROXY_PORT, timeout=2)
+    rec["proxy_port"] = PROXY_PORT
+    rec["proxy_listening"] = "listening" if okpx else "closed"
+    if not okpx:
+        rec["proxy_note"] = f"{infopx}; foreign sites fall back to DIRECT"
+    ok_direct, d_direct = tcp_ok("www.baidu.com", 443)
+    rec["domestic_direct"] = ok_direct
+    if not ok_direct:
+        rec["domestic_err"] = d_direct
+    ok_g, g_info = tcp_ok("www.google.com", 443, timeout=4)
+    rec["google_direct"] = ok_g
+    if not ok_g:
+        rec["google_note"] = g_info
+    if okpx:
+        okp, p_info = proxy_connect_ok("www.google.com", 443)
+        rec["google_via_proxy"] = okp
+        rec["proxy_handshake"] = p_info
+    _json_out(rec)
+    return 0 if rec.get("cdp") == "up" else 2
+
+
+def cmd_tabs(args) -> int:
+    pages = http_json(args.endpoint, "/json/list")
+    out = [{"id": t.get("id"), "type": t.get("type"), "title": (t.get("title") or "")[:80],
+            "url": (t.get("url") or "")[:160]} for t in pages]
+    _json_out({"count": len(out), "targets": out})
+    return 0
+
+
+def cmd_nav(args) -> int:
+    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
+    try:
+        nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
+        state = wait_ready(cdp, sid)
+        title = cdp.js(sid, "document.title") or ""
+        href = cdp.js(sid, "location.href") or ""
+        rec = {"ok": "errorText" not in nav, "targetId": tid, "created": created,
+               "readyState": state, "title": title[:120], "url": href[:200]}
+        if "errorText" in nav:  # 网络层失败时唯一可靠的原因（chrome-error:// 页面读不到文本）
+            rec["errorText"] = nav["errorText"]
+        if "__err__" in nav:
+            rec["navigate_error"] = nav["__err__"]
+        _json_out(rec)
+        return 0 if rec["ok"] else 2
+    finally:
+        close_session(cdp, tid, created, keep=getattr(args, "keep", False))
+
+
+def cmd_eval(args) -> int:
+    expr = args.expr
+    if args.file:
+        with open(args.file, encoding="utf-8") as f:
+            expr = f.read()
+    if not expr:
+        _json_out({"ok": False, "error": "empty expression"})
+        return 2
+    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
+    try:
+        r = cdp.call("Runtime.evaluate",
+                     {"expression": expr, "awaitPromise": True, "returnByValue": True},
+                     sid, timeout=args.timeout)
+        if "__err__" in r:
+            _json_out({"ok": False, "error": r["__err__"]})
+            return 2
+        res = r.get("result", {})
+        _json_out({"ok": True, "targetId": tid, "type": res.get("type"),
+                   "value": res.get("value"), "description": res.get("description")})
+        return 0
+    finally:
+        close_session(cdp, tid, created, keep=getattr(args, "keep", False))
+
+
+FETCH_JS = r"""
+(async () => {
+  try {
+    const r = await fetch(URL_ARG, {credentials: 'include'});
+    const ct = r.headers.get('content-type') || '';
+    const ab = await r.arrayBuffer();
+    const u = new Uint8Array(ab);
+    let bin = '';
+    for (let i = 0; i < u.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    }
+    return JSON.stringify({s: r.status, ct: ct, n: u.length, b64: btoa(bin)});
+  } catch (e) { return JSON.stringify({err: String(e)}); }
+})()
+"""
+
+
+def cmd_fetch(args) -> int:
+    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
+    try:
+        if args.nav:
+            cdp.call("Page.navigate", {"url": args.nav}, sid, timeout=70)
+            wait_ready(cdp, sid)
+        expr = FETCH_JS.replace("URL_ARG", json.dumps(args.url))
+        v = cdp.js(sid, expr, timeout=args.timeout)
+        try:
+            d = json.loads(v or "{}")
+        except Exception:
+            d = {"err": f"bad json: {str(v)[:120]}"}
+        if d.get("err"):
+            _json_out({"ok": False, "error": d["err"]})
+            return 2
+        data = base64.b64decode(d.get("b64") or "")
+        meta = {"ok": True, "targetId": tid, "http_status": d.get("s"),
+                "content_type": d.get("ct"), "bytes": len(data)}
+        if data[:4] != b"%PDF":
+            meta["ok"] = False
+            meta["error"] = "not_pdf"
+            meta["head_hex"] = data[:16].hex()
+            _json_out(meta)
+            return 2
+        out = args.out or os.path.join(os.getcwd(), "fetched.pdf")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "wb") as f:
+            f.write(data)
+        meta["saved"] = os.path.abspath(out)
+        meta["md5"] = hashlib.md5(data).hexdigest()
+        _json_out(meta)
+        return 0
+    finally:
+        close_session(cdp, tid, created, keep=getattr(args, "keep", False))
+
+
+def _snap(d: str) -> dict:
+    """out_dir 快照：文件名 -> (size, mtime_ns)。
+
+    下载落地有两种形态：新文件，或 Chrome 直接覆盖同名文件（mtime/size 变）。
+    只看「有没有新名字」会把后者误判成 download_not_observed。
+    """
+    out = {}
+    for f in os.listdir(d):
+        try:
+            st = os.stat(os.path.join(d, f))
+            out[f] = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            pass
+    return out
+
+
+def cmd_harvest(args) -> int:
+    out_dir = os.path.abspath(args.out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    name = args.name or (re.sub(r"[^0-9A-Za-z._-]+", "_", args.url.split("?")[0])[-60:] or "download") + ".pdf"
+    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
+    try:
+        # 顺序是硬的：必须在任何会触发下载的动作之前设好下载目录。
+        # 直链 PDF 的 Page.navigate 会立刻返回 isDownload=True 并落盘，
+        # 若先导航再 setDownloadBehavior，文件已进默认 Downloads，
+        # out_dir 永远等不到新文件（2026-11-09 Chrome/Edge 156 实测）。
+        before = _snap(out_dir)
+        r = cdp.call("Browser.setDownloadBehavior",
+                     {"behavior": "allow", "downloadPath": out_dir, "eventsEnabled": True})
+        if "__err__" in r:
+            _json_out({"ok": False, "error": r["__err__"]})
+            return 2
+        nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
+        state = wait_ready(cdp, sid)
+        time.sleep(args.settle)
+        # 直链附件：上一步已下载完（isDownload=True）；内联 PDF / 中间页
+        # （isDownload=False）再用页面内 <a download> 强制原生下载。
+        if not nav.get("isDownload"):
+            js = ("(()=>{const a=document.createElement('a');a.href=location.href;"
+                  "a.download=%s;document.body.appendChild(a);a.click();return location.href;})()"
+                  % json.dumps(name))
+            cdp.js(sid, js, timeout=20)
+        url_base = os.path.basename(args.url.split("?")[0]) or ""
+        prefer = [x for x in (args.name, url_base) if x]
+        got = None
+        end = time.time() + args.timeout
+        while time.time() < end:
+            cur = _snap(out_dir)
+            changed = [f for f, meta in cur.items()
+                       if f not in before or cur[f] != before[f]]
+            ready = [f for f in changed if not f.endswith(".crdownload")]
+            if ready:
+                cand = [f for f in prefer if f in ready]
+                if not cand:
+                    pool = [f for f in ready if f.lower().endswith(
+                        (".pdf", ".zip", ".bin", ".html", ".htm", ".doc", ".docx",
+                         ".xls", ".xlsx", ".csv", ".txt"))] or ready
+                    cand = sorted(pool, key=lambda f: (-cur[f][0], f))
+                got = os.path.join(out_dir, cand[0])
+                time.sleep(0.4)  # 让重命名/落盘收尾
+                break
+            time.sleep(0.5)
+        rec = {"ok": bool(got), "targetId": tid, "readyState": state,
+               "navigate_isDownload": bool(nav.get("isDownload")), "out_dir": out_dir}
+        if not got:
+            rec["error"] = "download_not_observed"
+            _json_out(rec)
+            return 2
+        # behavior=allow 时浏览器用服务端 suggestedFilename；需要指定名字就
+        # 重命名，但绝不覆盖下载前已存在的文件。
+        if args.name and os.path.basename(got) != args.name and args.name not in before:
+            dst = os.path.join(out_dir, args.name)
+            os.replace(got, dst)
+            got = dst
+        elif args.name and os.path.basename(got) != args.name:
+            rec["name_note"] = "kept original name: target existed before download"
+        size = os.path.getsize(got)
+        with open(got, "rb") as f:
+            head = f.read(4)
+        rec.update({"file": got, "bytes": size, "pdf": head == b"%PDF"})
+        if head != b"%PDF":
+            rec["ok"] = False
+            rec["error"] = "not_pdf（多为无权限/仅摘要页，或该站禁止下载）"
+        _json_out(rec)
+        return 0 if rec["ok"] else 2
+    finally:
+        close_session(cdp, tid, created, keep=getattr(args, "keep", False))
+
+
+def cmd_check(args) -> int:
+    rows = []
+    bad = 0
+    for p in args.files:
+        rec = {"file": os.path.abspath(p)}
+        if not os.path.exists(p):
+            rec.update({"ok": False, "error": "missing"})
+            bad += 1
+            rows.append(rec)
+            continue
+        size = os.path.getsize(p)
+        h = hashlib.md5()
+        with open(p, "rb") as f:
+            head = f.read(4)
+            f.seek(max(0, size - 2048))
+            tail = f.read()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        ok = head == b"%PDF" and b"%%EOF" in tail and size > 1024
+        rec.update({"ok": ok, "bytes": size, "pdf_head": head == b"%PDF",
+                    "eof_marker": b"%%EOF" in tail, "md5": h.hexdigest()})
+        if not ok:
+            bad += 1
+        rows.append(rec)
+    _json_out({"count": len(rows), "bad": bad, "rows": rows})
+    return 0 if bad == 0 else 2
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="零外部框架的 CDP 小工具（依赖 websocket-client）")
+    ap.add_argument("--endpoint", default=os.environ.get("BROWSER_CDP", DEFAULT_ENDPOINT),
+                    help=f"CDP HTTP 端点，默认 {DEFAULT_ENDPOINT}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="探活：CDP / 17890 / 直连").set_defaults(func=cmd_doctor)
+
+    sub.add_parser("tabs", help="列目标页").set_defaults(func=cmd_tabs)
+
+    p = sub.add_parser("nav", help="导航（默认新开标签）")
+    p.add_argument("url")
+    p.add_argument("--tab", help="复用已有 targetId")
+    p.add_argument("--keep", action="store_true", help="干完不关标签，留给后续 --tab")
+    p.set_defaults(func=cmd_nav)
+
+    p = sub.add_parser("eval", help="页面内求值")
+    p.add_argument("expr", nargs="?", default="")
+    p.add_argument("--file", help="从文件读 JS")
+    p.add_argument("--tab")
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--timeout", type=float, default=60)
+    p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("fetch", help="页面内 fetch 取字节（同源、带 cookie）")
+    p.add_argument("url")
+    p.add_argument("--out", help="保存路径（.pdf）")
+    p.add_argument("--nav", help="先导航到这个落地页，再发起 fetch")
+    p.add_argument("--tab")
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--timeout", type=float, default=120)
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("harvest", help="真导航 + <a download> 浏览器原生下载")
+    p.add_argument("url")
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--name")
+    p.add_argument("--tab")
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--settle", type=float, default=1.5, help="导航完成后等待秒数")
+    p.add_argument("--timeout", type=float, default=90, help="等下载落盘的总秒数")
+    p.set_defaults(func=cmd_harvest)
+
+    p = sub.add_parser("check", help="校验已落盘 PDF")
+    p.add_argument("files", nargs="+")
+    p.set_defaults(func=cmd_check)
+
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except ImportError as e:
+        _json_out({"ok": False, "error": f"缺依赖：{e}；装 websocket-client 或用本机 python 运行"})
+        return 2
+    except Exception as e:  # 网络/协议错误统一收敛成 exit 2，方便上层判分支
+        _json_out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
