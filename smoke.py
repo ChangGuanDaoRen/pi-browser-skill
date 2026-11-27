@@ -323,7 +323,7 @@ def check_harvest_behaviour(doctor: dict) -> None:
     stash_before = set(glob.glob(os.path.join(tempfile.gettempdir(), "pi-cdp-stash-*")))
     try:
         code, data = run_cdp("harvest", base + "/small.pdf", "--out-dir", out,
-                             "--name", "x.pdf", "--timeout", "40", timeout=90)
+                             "--name", "x.pdf", "--timeout", "40", "--new", "--close", timeout=90)
         got = sorted(os.listdir(out))
         add("PASS" if code == 0 and data.get("ok") else "FAIL",
             f"harvest 小文件: {data.get('error') or 'ok'} bytes={data.get('bytes')}")
@@ -334,14 +334,14 @@ def check_harvest_behaviour(doctor: dict) -> None:
         add("PASS" if data.get("staged") else "FAIL", "下载先进暂存（staged=true）")
 
         code2, data2 = run_cdp("harvest", base + "/slow.bin", "--out-dir", out,
-                               "--max-bytes", "1048576", "--timeout", "30", timeout=90)
+                               "--max-bytes", "1048576", "--timeout", "30", "--new", "--close", timeout=90)
         add("PASS" if code2 != 0 and data2.get("error") == "E_DOWNLOAD_TOO_LARGE" else "FAIL",
             f"超限中止: {data2.get('error')} bytesSeen={data2.get('bytesSeen')}")
         add("PASS" if sorted(os.listdir(out)) == ["x.pdf"] else "FAIL",
             f"超限后目标目录没有半成品（{sorted(os.listdir(out))}）")
 
         code3, data3 = run_cdp("harvest", base + "/blocked.html", "--out-dir", out,
-                               "--name", "y.pdf", "--timeout", "30", timeout=90)
+                               "--name", "y.pdf", "--timeout", "30", "--new", "--close", timeout=90)
         add("PASS" if code3 != 0 and "html" in str(data3.get("error", "")) else "FAIL",
             f"HTML 中间页被拒: {data3.get('error')}")
         add("PASS" if sorted(os.listdir(out)) == ["x.pdf"] else "FAIL",

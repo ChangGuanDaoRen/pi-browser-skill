@@ -33,14 +33,22 @@ wscript "%USERPROFILE%\.pi\agent\skills\browser\启动调试浏览器-Edge.vbs"
 
 ## 操作
 ```
-python browser_cdp.py tabs                     # 列标签页
-python browser_cdp.py nav <url>                # 导航
-python browser_cdp.py eval "<js>"              # 页面内求值
+python browser_cdp.py tabs                     # 列标签页（work=true 是当前工作页）
+python browser_cdp.py nav <url>                # 复用工作页导航，没有才新开
+python browser_cdp.py eval "<js>"              # 页面内求值（同一个工作页）
 python browser_cdp.py fetch <url> --out <f>    # 同源带 cookie 取字节
-python browser_cdp.py harvest <url>            # 真导航 + 原生下载（暂存→校验→原子交付）
+python browser_cdp.py harvest <url> --out-dir D  # 真导航 + 原生下载（暂存→校验→原子交付）
 python browser_cdp.py harvest <url> --out-dir D --max-bytes 8388608
-python browser_cdp.py check <pdf>              # 校验落盘 PDF
+python browser_cdp.py close                    # 关掉工作页
+python browser_cdp.py check <file>             # 校验落盘文件
 ```
+
+### 标签页纪律
+
+- 默认**复用**上次的工作页（记在 `~/.pi/agent/browser-worktab.json`），没有才复用当前已有页，再没有才新建。
+- `--new` 强制新开一个，`--close` 干完关掉；`close` 子命令单独收尾。
+- 同一件事（打开→读→点→取）只占一个标签，不要每步 `--new`。
+- 冒烟测试固定用 `--new --close`，不碰用户正在看的页面。
 默认端点 9225（Edge）；Chrome 用 `--endpoint http://127.0.0.1:9235`。
 
 ## 下载落盘规则（harvest）
