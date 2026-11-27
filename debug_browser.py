@@ -636,11 +636,13 @@ def cmd_launch():
         log('WARNING PAC 不可用，改用 %s' % proxy_note)
 
     # 3) Launch the self-contained profile. No legacy process is killed.
+    # 不传 --remote-allow-origins=*：通配 Origin 等于把 CDP 开放给任意网页源，
+    # 而 CDP 能执行任意 JS、读带登录态的页面。本工具自己的客户端发的是无 Origin
+    # 的请求（suppress_origin），不需要通配。
     args = [
         browser,
         '--user-data-dir=%s' % PROFILE,
         '--remote-debugging-port=%d' % cdp_port,
-        '--remote-allow-origins=*',
         *proxy_args,
         '--no-first-run',
         '--no-default-browser-check',

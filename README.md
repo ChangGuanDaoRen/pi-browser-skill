@@ -60,6 +60,12 @@ python browser_cdp.py harvest https://example.com/big.zip --out-dir .\downloads 
 
 Chrome 引擎用 `--endpoint http://127.0.0.1:9235` 指定端口。
 
+### 标签页纪律
+
+默认复用上次的工作页（`~/.pi/agent/browser-worktab.json` 记着它的 id），没有才复用当前已有页，
+再没有才新建。`--new` 强制新开，`--close` 干完关掉，`close` 子命令单独收尾。
+同一件事只占一个标签，不会越开越多。
+
 ### harvest 的落盘保证
 
 - 浏览器先下到系统临时目录的 `pi-cdp-stash-*`，不直接写目标目录。
@@ -79,6 +85,7 @@ Chrome 引擎用 `--endpoint http://127.0.0.1:9235` 指定端口。
 - 不杀任何已有进程：端口被占只报错，让你自己关。
 - 不改系统代理、不动注册表。
 - 不内置授权卡/守护进程（早期版本有，已移除；权限交给宿主 agent 的确认机制）。
+- 不传 `--remote-allow-origins=*`：CDP 能执行任意 JS、读带登录态的页面，通配 Origin 等于把它开放给任意网页源。
 
 ## 许可
 
