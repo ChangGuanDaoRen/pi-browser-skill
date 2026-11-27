@@ -31,9 +31,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import sys
+import tempfile
 import time
+import uuid
 import urllib.request
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:9225"
@@ -332,6 +335,92 @@ def cmd_fetch(args) -> int:
         close_session(cdp, tid, created, keep=getattr(args, "keep", False))
 
 
+ILLEGAL_NAME_CHARS = '<>:"|?*'
+MAGIC = [
+    (b"%PDF-", "pdf"),
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpeg"),
+    (b"GIF8", "gif"),
+    (b"RIFF", "riff"),
+    (b"PK\x03\x04", "zip"),
+    (b"\x1f\x8b", "gzip"),
+    (b"7z\xbc\xaf\x27\x1c", "7z"),
+    (b"MZ", "exe"),
+]
+
+
+def sanitize_name(name: str, fallback: str = "download") -> str:
+    """只当文件名用：取最后一段、剥 Windows 非法字符与控制字符、去首尾点、限长 120。
+
+    `C:\\Windows\\evil.pdf` 和 `..\\..\\evil.pdf` 都只会剩下 `evil.pdf`，
+    空名 / `.` / `..` 退回 fallback。
+    """
+    if not name:
+        return fallback
+    base = str(name).replace("\\", "/").split("/")[-1]
+    base = "".join(ch for ch in base if ord(ch) >= 32 and ch not in ILLEGAL_NAME_CHARS)
+    base = base.strip().strip(".")
+    if base in ("", ".", ".."):
+        return fallback
+    stem, dot, ext = base.rpartition(".")
+    if dot and 0 < len(ext) <= 10:
+        base = stem[:110].rstrip(". ") + "." + ext
+    else:
+        base = base[:120].rstrip(". ")
+    return base or fallback
+
+
+def read_head(path: str, want: int = 4096) -> bytes:
+    """只读文件头 want 字节，绝不整读。"""
+    with open(path, "rb") as f:
+        return f.read(want)
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def detect_type(head: bytes) -> str:
+    for sig, name in MAGIC:
+        if head.startswith(sig):
+            return name
+    if head[:512].lstrip().lower().startswith((b"<!doctype html", b"<html")):
+        return "html"
+    return "unknown"
+
+
+def validate_file(path: str, max_bytes: int = 64 << 20) -> dict:
+    """落盘后校验：大小、头 4096 字节魔数、流式 sha256。不整读文件。"""
+    size = os.path.getsize(path)
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    rec = {"file": path, "bytes": size, "ext": ext, "maxBytes": max_bytes}
+    if size == 0:
+        rec.update({"ok": False, "error": "empty_file"})
+        return rec
+    if size > max_bytes:
+        rec.update({"ok": False, "error": "E_DOWNLOAD_TOO_LARGE", "sha256": None})
+        return rec
+    head = read_head(path, 4096)
+    kind = detect_type(head)
+    rec.update({
+        "ok": kind not in ("unknown", "html"),
+        "type": kind,
+        "typeMatchesExt": kind == ext or (kind == "jpeg" and ext in ("jpg", "jpeg")),
+        "headBytesRead": len(head),
+        "headHex": head[:16].hex(),
+        "sha256": sha256_file(path),
+    })
+    if kind == "html":
+        rec["error"] = "html_content（多为风控页/中间页，不是目标文件）"
+    elif kind == "unknown":
+        rec["error"] = "unknown_magic"
+    return rec
+
+
 def _snap(d: str) -> dict:
     """out_dir 快照：文件名 -> (size, mtime_ns)。
 
@@ -348,19 +437,64 @@ def _snap(d: str) -> dict:
     return out
 
 
+def _deliver(src: str, out_dir: str, name: str) -> tuple[str, bool]:
+    """同卷 os.replace 原子交付；跨卷先复制到同目录 .pi-part-* 再 rename。
+
+    目标名已存在时不覆盖：保留浏览器给的原名（与旧行为一致）。
+    """
+    dst = os.path.join(out_dir, name)
+    if os.path.exists(dst):
+        dst = os.path.join(out_dir, os.path.basename(src))
+        if os.path.exists(dst):
+            raise FileExistsError(f"目标已存在：{dst}")
+    try:
+        os.replace(src, dst)
+        return dst, True
+    except OSError:
+        part = os.path.join(out_dir, ".pi-part-" + uuid.uuid4().hex)
+        try:
+            shutil.copyfile(src, part)
+            if os.path.getsize(part) != os.path.getsize(src):
+                raise OSError("copy_size_mismatch")
+            os.replace(part, dst)
+        except BaseException:
+            for p in (part, dst):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            raise
+        return dst, True
+
+
+def _stash_bytes(d: str) -> int:
+    total = 0
+    for f in os.listdir(d):
+        try:
+            total += os.path.getsize(os.path.join(d, f))
+        except OSError:
+            pass
+    return total
+
+
 def cmd_harvest(args) -> int:
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
-    name = args.name or (re.sub(r"[^0-9A-Za-z._-]+", "_", args.url.split("?")[0])[-60:] or "download") + ".pdf"
-    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
+    max_bytes = max(0, int(args.max_bytes))
+    default_name = (re.sub(r"[^0-9A-Za-z._-]+", "_", args.url.split("?")[0])[-60:] or "download") + ".pdf"
+    name = sanitize_name(args.name, default_name) if args.name else default_name
+    stash = tempfile.mkdtemp(prefix="pi-cdp-stash-")
+    cdp = sid = tid = created = None
     try:
+        cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=not args.tab)
         # 顺序是硬的：必须在任何会触发下载的动作之前设好下载目录。
         # 直链 PDF 的 Page.navigate 会立刻返回 isDownload=True 并落盘，
         # 若先导航再 setDownloadBehavior，文件已进默认 Downloads，
         # out_dir 永远等不到新文件（2026-11-09 Chrome/Edge 156 实测）。
-        before = _snap(out_dir)
+        # 下载先进私有暂存目录，校验通过才搬进 out_dir（不写半成品）。
+        before = {}
         r = cdp.call("Browser.setDownloadBehavior",
-                     {"behavior": "allow", "downloadPath": out_dir, "eventsEnabled": True})
+                     {"behavior": "allow", "downloadPath": stash, "eventsEnabled": True})
         if "__err__" in r:
             _json_out({"ok": False, "error": r["__err__"]})
             return 2
@@ -375,14 +509,28 @@ def cmd_harvest(args) -> int:
                   % json.dumps(name))
             cdp.js(sid, js, timeout=20)
         url_base = os.path.basename(args.url.split("?")[0]) or ""
-        prefer = [x for x in (args.name, url_base) if x]
+        prefer = [x for x in (name, url_base) if x]
+        rec = {"targetId": tid, "readyState": state,
+               "navigate_isDownload": bool(nav.get("isDownload")),
+               "out_dir": out_dir, "maxBytes": max_bytes,
+               "staged": True, "atomic": False, "delivered": None}
         got = None
         end = time.time() + args.timeout
         while time.time() < end:
-            cur = _snap(out_dir)
-            changed = [f for f, meta in cur.items()
-                       if f not in before or cur[f] != before[f]]
-            ready = [f for f in changed if not f.endswith(".crdownload")]
+            cur = _snap(stash)
+            total = sum(v[0] for v in cur.values())
+            if max_bytes and total > max_bytes:
+                for f in os.listdir(stash):
+                    try:
+                        os.unlink(os.path.join(stash, f))
+                    except OSError:
+                        pass
+                rec.update({"ok": False, "error": "E_DOWNLOAD_TOO_LARGE",
+                            "bytesSeen": total, "stagedCleaned": True})
+                _json_out(rec)
+                return 2
+            ready = [f for f in cur
+                     if not f.lower().endswith((".crdownload", ".tmp"))]
             if ready:
                 cand = [f for f in prefer if f in ready]
                 if not cand:
@@ -390,35 +538,59 @@ def cmd_harvest(args) -> int:
                         (".pdf", ".zip", ".bin", ".html", ".htm", ".doc", ".docx",
                          ".xls", ".xlsx", ".csv", ".txt"))] or ready
                     cand = sorted(pool, key=lambda f: (-cur[f][0], f))
-                got = os.path.join(out_dir, cand[0])
-                time.sleep(0.4)  # 让重命名/落盘收尾
+                got = os.path.join(stash, cand[0])
+                # 等大小稳定：有的站点直接写正式名（没有 .crdownload），
+                # 早一步校验会把半成品当成成品。
+                prev = -1
+                for _ in range(20):
+                    try:
+                        cur_size = os.path.getsize(got)
+                    except OSError:
+                        break
+                    if cur_size == prev:
+                        break
+                    prev = cur_size
+                    time.sleep(0.15)
                 break
             time.sleep(0.5)
-        rec = {"ok": bool(got), "targetId": tid, "readyState": state,
-               "navigate_isDownload": bool(nav.get("isDownload")), "out_dir": out_dir}
         if not got:
             rec["error"] = "download_not_observed"
             _json_out(rec)
             return 2
-        # behavior=allow 时浏览器用服务端 suggestedFilename；需要指定名字就
-        # 重命名，但绝不覆盖下载前已存在的文件。
-        if args.name and os.path.basename(got) != args.name and args.name not in before:
-            dst = os.path.join(out_dir, args.name)
-            os.replace(got, dst)
-            got = dst
-        elif args.name and os.path.basename(got) != args.name:
-            rec["name_note"] = "kept original name: target existed before download"
-        size = os.path.getsize(got)
-        with open(got, "rb") as f:
-            head = f.read(4)
-        rec.update({"file": got, "bytes": size, "pdf": head == b"%PDF"})
-        if head != b"%PDF":
-            rec["ok"] = False
-            rec["error"] = "not_pdf（多为无权限/仅摘要页，或该站禁止下载）"
+
+        # 1) 校验（大小 / 魔数 / sha256），不通过就丢，绝不进 out_dir
+        check = validate_file(got, max_bytes)
+        rec.update({"type": check.get("type"), "typeMatchesExt": check.get("typeMatchesExt"),
+                    "sha256": check.get("sha256"), "headHex": check.get("headHex"),
+                    "headBytesRead": check.get("headBytesRead"), "bytes": check.get("bytes")})
+        if not check.get("ok"):
+            rec.update({"ok": False, "error": check.get("error"), "stagedCleaned": True})
+            _json_out(rec)
+            return 2
+
+        # 2) 交付：同卷 rename，失败走 .pi-part + rename
+        try:
+            delivered, atomic = _deliver(got, out_dir, name)
+        except Exception as e:
+            rec.update({"ok": False, "error": f"deliver_failed: {type(e).__name__}: {e}",
+                        "stagedCleaned": True})
+            _json_out(rec)
+            return 2
+        rec.update({"ok": True, "file": delivered, "delivered": delivered,
+                    "atomic": atomic, "pdf": check.get("type") == "pdf"})
+        if os.path.basename(delivered) != name:
+            rec["name_note"] = "kept original name: target existed before delivery"
         _json_out(rec)
-        return 0 if rec["ok"] else 2
+        return 0
     finally:
-        close_session(cdp, tid, created, keep=getattr(args, "keep", False))
+        try:
+            if cdp is not None:
+                cdp.call("Browser.setDownloadBehavior", {"behavior": "default"})
+        except Exception:
+            pass
+        shutil.rmtree(stash, ignore_errors=True)
+        if cdp is not None:
+            close_session(cdp, tid, created, keep=getattr(args, "keep", False))
 
 
 def cmd_check(args) -> int:
@@ -485,10 +657,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=120)
     p.set_defaults(func=cmd_fetch)
 
-    p = sub.add_parser("harvest", help="真导航 + <a download> 浏览器原生下载")
+    p = sub.add_parser("harvest", help="真导航 + <a download> 浏览器原生下载（暂存→校验→原子交付）")
     p.add_argument("url")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--name")
+    p.add_argument("--max-bytes", type=int, default=64 << 20,
+                   help="单文件上限，默认 64 MB，只能往小调")
     p.add_argument("--tab")
     p.add_argument("--keep", action="store_true")
     p.add_argument("--settle", type=float, default=1.5, help="导航完成后等待秒数")

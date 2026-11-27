@@ -54,10 +54,19 @@ python browser_cdp.py tabs
 python browser_cdp.py nav https://example.com
 python browser_cdp.py eval "document.title"
 python browser_cdp.py fetch https://example.com/api --out out.bin
-python browser_cdp.py harvest https://example.com/file.zip
+python browser_cdp.py harvest https://example.com/file.pdf --out-dir .\downloads
+python browser_cdp.py harvest https://example.com/big.zip --out-dir .\downloads --max-bytes 8388608
 ```
 
 Chrome 引擎用 `--endpoint http://127.0.0.1:9235` 指定端口。
+
+### harvest 的落盘保证
+
+- 浏览器先下到系统临时目录的 `pi-cdp-stash-*`，不直接写目标目录。
+- 落盘后校验：头 4096 字节魔数 + 流式 sha256；HTML 风控页、空文件、未知类型都拒绝。
+- `--max-bytes` 默认 64 MB，边下边量，超限立即中止并清空暂存。
+- 交付用同卷 `os.replace`；跨卷先写 `.pi-part-*` 再 rename，失败不留半成品。
+- `--name` 会消毒（取末段、剥非法字符、去首尾点、限长 120），`..\..\x.pdf` 只剩 `x.pdf`。
 
 ## 依赖
 

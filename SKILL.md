@@ -37,10 +37,20 @@ python browser_cdp.py tabs                     # 列标签页
 python browser_cdp.py nav <url>                # 导航
 python browser_cdp.py eval "<js>"              # 页面内求值
 python browser_cdp.py fetch <url> --out <f>    # 同源带 cookie 取字节
-python browser_cdp.py harvest <url>            # 真导航 + 原生下载
+python browser_cdp.py harvest <url>            # 真导航 + 原生下载（暂存→校验→原子交付）
+python browser_cdp.py harvest <url> --out-dir D --max-bytes 8388608
 python browser_cdp.py check <pdf>              # 校验落盘 PDF
 ```
 默认端点 9225（Edge）；Chrome 用 `--endpoint http://127.0.0.1:9235`。
+
+## 下载落盘规则（harvest）
+
+- **暂存**：浏览器先下到系统临时目录的 `pi-cdp-stash-*`，不直接写目标目录。
+- **校验**：大小、头 4096 字节魔数、流式 sha256；HTML 中间页/风控页、空文件、未知类型一律拒绝。
+- **体积闸**：`--max-bytes` 默认 64 MB，等待落盘期间边下边量，超限立即中止并清空暂存。
+- **交付**：同卷 `os.replace` 原子搬运；跨卷先写同目录 `.pi-part-*` 再 rename。失败时目标目录不会出现半成品。
+- **名字**：`--name` 只当文件名用——取末段、剥 Windows 非法字符、去首尾点、限长 120，`..\..\x.pdf` 只会剩下 `x.pdf`。
+- 结果里 `staged` / `atomic` / `delivered` / `sha256` / `type` 是读数，可直接当验收证据。
 
 ## PAC 与代理的归属（2026-11-26 起）
 - `8767` 的 PAC 由 **`C:\tools\proxy\pac.py`** 提供，内容固定指向 `127.0.0.1:17890`。
@@ -51,4 +61,5 @@ python browser_cdp.py check <pdf>              # 校验落盘 PDF
 - 不要用 curl 判出网：本机没有 IPv6 出口，curl 会先试 AAAA 空转 20 秒；用 `doctor` 或 `curl -4`。
 - 不要杀用户手动启动的浏览器或内核；端口被占只报错。
 - 授权卡层（agent-control）已退役；`use_agent_control` 在配置里默认 false。
-- 冒烟：`python smoke.py`（agent-control 不存在时不检查）。
+- 冒烟：`python smoke.py`。静态检查随时跑；`harvest` 行为检查在没有 CDP 时打 SKIP（不算失败），
+  其中假 CDP 那组不依赖浏览器，任何环境都会真跑一遍交付/超限/拒收三条路径。
