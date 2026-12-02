@@ -18,7 +18,7 @@ pi 通过 MCP 服务 **`browser`** 使用它，工具名 `mcp__browser__<action>
 | `mcp__browser__launch` | 起浏览器（**有副作用**：弹窗口，先问用户） |
 | `mcp__browser__tabs` | 列页，带 owner 归属 |
 | `mcp__browser__nav` | 导航到自己的页（默认复用，`new:true` 才新开） |
-| `mcp__browser__eval` | 页面内跑 JS：读 DOM、点按钮、填表 |
+| `mcp__browser__eval` | 页面内跑 JS：读 DOM、点按钮、填表。JS 抛异常返回 `javascript_exception`，别当成功 |
 | `mcp__browser__fetch` | 页面上下文 fetch（同源带 cookie），只收 PDF |
 | `mcp__browser__harvest` | 真导航 + 原生下载：暂存→校验→原子交付 |
 | `mcp__browser__check` | 校验落盘 PDF（头/EOF/md5） |
@@ -29,10 +29,11 @@ pi 通过 MCP 服务 **`browser`** 使用它，工具名 `mcp__browser__<action>
 ## 纪律
 
 - **一个 owner 一页**：默认只用自己名下的页，不带 `new` 不会顶掉别的 agent 的页；`--tab <id>` 显式指定才接管。
+- owner 默认取环境变量 `BROWSER_OWNER`，没有再取客户端名；同一程序开多个实例时要靠这个变量区分。
 - 同一件事（打开→读→点→取）只占一个标签；冒烟测试用 `new:true` + `close_after:true`，不碰用户正在看的页。
-- `doctor` 报 `cdp: down` 才是浏览器没起；报 `proxy_listening: closed` 是代理那边的问题，别重启浏览器。
+- `doctor` 报 `cdp: down` 才是浏览器没起；`degraded: true`（代理没起）只是降级，外网站点会走直连失败，别重启浏览器。
 - 出网判定用 `doctor`，不要用 curl（本机没有 IPv6 出口，会先空转 20 秒）。
-- 下载一律走 `harvest`（体积闸默认 64 MB，`max_bytes` 只能往小调），交付目录里不会出现半成品。
+- 下载一律走 `harvest`（体积闸 64 MB，MCP 层是硬上限），交付目录里不会出现半成品；导航失败会返回 `nav_failed`，别接着当下载成功。
 - 纯文本抓取（文档、搜索结果）用 `web-search`，不要为读一段正文去起浏览器。
 
 ## 启动与排障

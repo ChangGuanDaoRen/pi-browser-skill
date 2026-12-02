@@ -690,6 +690,8 @@ def cmd_doctor():
     out['pac_bytes'] = len(body2) if st2 == 200 else str(body2)
     listening = port_open(pport)
     out['proxy_listening'] = 'listening' if listening else 'closed'
+    # 降级（PAC 不在 / 代理没起）只是警告：浏览器已经起来就不该返回失败码
+    out['degraded'] = (out['pac'] != 'up') or (not listening)
     if not listening:
         out['proxy_note'] = ('%s not reachable; foreign sites fall back to '
                              'DIRECT and will fail on DNS pollution. Start a '
@@ -699,7 +701,7 @@ def cmd_doctor():
     say(json.dumps(out, ensure_ascii=False, indent=2))
     log('doctor: cdp=%s pac=%s proxy(%s)=%s'
         % (out['cdp'], out['pac'], PROXY_SERVER, out['proxy_listening']))
-    return 0 if out['cdp'] == 'up' and out['pac'] == 'up' else 1
+    return 0 if out['cdp'] == 'up' else 1
 
 
 def main():

@@ -10,12 +10,15 @@
   B. 两个引擎的 config.json、PAC、启动器
   C. browser_cdp.py doctor
   D. 纯函数：文件名消毒 / 魔数 / 只读 4 KB / sha256 / 体积闸
-  E. owner 归属：消毒 / 端点 slug / 工作页读写 / 端点锁互斥
-  F. 行为（需 CDP）：本地 HTTP 服务 + 暂存→校验→原子交付 + 超限中止
+  E. owner 归属：消毒 / 端点 slug / 工作页读写 / 端点锁与操作锁互斥
+  F. MCP：握手、工具清单、doctor 调用、未知工具、协议纯净性
+  G. 行为（需 CDP）：本地 HTTP 服务 + 暂存→校验→原子交付 + 超限中止
+  H. 并发（需 CDP）：两个 owner 并行导航拿到不同的页
 """
 from __future__ import annotations
 
 import glob
+import contextlib
 import hashlib
 import http.server
 import json
@@ -122,6 +125,12 @@ def check_compile() -> None:
         HERE / "smoke.py",
         HERE / "chrome" / "debug_browser.py",
     ]
+    for extra in ("requirements.txt", "README.md", "SKILL.md", "LICENSE", "proxy.pac"):
+        if not (HERE / extra).is_file():
+            add("FAIL", f"缺少 {extra}")
+    if (HERE / "requirements.txt").is_file():
+        req = (HERE / "requirements.txt").read_text(encoding="utf-8").strip()
+        add("PASS" if "websocket-client" in req else "FAIL", f"requirements.txt 声明依赖（{req}）")
     for extra in ("agent-control/service_ctl.py", "agent-control/daemon.py"):
         ep = HERE / extra
         if ep.is_file():
@@ -415,6 +424,128 @@ def check_owner() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+
+def check_locks() -> None:
+    """两级锁：端点锁只保护选页，操作锁保护整段操作；不同 key 不该互相阻塞。"""
+    import browser_owner as O
+
+    d = tempfile.mkdtemp(prefix="smoke-locks-")
+    old = os.environ.get("BROWSER_STATE_DIR")
+    os.environ["BROWSER_STATE_DIR"] = d
+    ep = "http://127.0.0.1:9225"
+    try:
+        try:
+            with O.op_lock(ep, "page-abc", timeout=0.4):
+                with O.op_lock(ep, "page-abc", timeout=0.4):
+                    pass
+            add("FAIL", "操作锁应该互斥")
+        except O.OwnerLockTimeout:
+            add("PASS", "操作锁互斥（同页第二个调用会等）")
+
+        try:
+            with O.op_lock(ep, "page-abc", timeout=0.4):
+                with O.op_lock(ep, "page-def", timeout=0.4):
+                    pass
+            add("PASS", "不同页的操作锁互不阻塞")
+        except O.OwnerLockTimeout:
+            add("FAIL", "不同页的锁不该互相阻塞")
+
+        try:
+            with O.endpoint_lock(ep, timeout=0.4):
+                with O.op_lock(ep, "page-abc", timeout=0.4):
+                    pass
+            add("PASS", "端点锁与操作锁是两把锁")
+        except O.OwnerLockTimeout:
+            add("FAIL", "端点锁不该挡住操作锁")
+    finally:
+        if old is None:
+            os.environ.pop("BROWSER_STATE_DIR", None)
+        else:
+            os.environ["BROWSER_STATE_DIR"] = old
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def check_mcp() -> None:
+    """MCP 握手 + 工具调用 + 协议纯净性（stdout 只能有 JSON 行）。"""
+    srv = str(HERE / "mcp_server.py")
+    env = dict(os.environ)
+    env["BROWSER_OWNER"] = "smoke-mcp"
+    p = subprocess.Popen([sys.executable, srv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1,
+                         cwd=str(HERE), env=env)
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-11-05", "clientInfo": {"name": "pi", "version": "t"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doctor", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+    ]
+    try:
+        for m in msgs:
+            p.stdin.write(json.dumps(m) + chr(10))
+        p.stdin.flush()
+        got = {}
+        lines = []
+        for _ in range(5):  # 通知不回，所以是 5 条响应
+            ln = p.stdout.readline()
+            if not ln:
+                break
+            lines.append(ln)
+            d = json.loads(ln)  # 读不出来就说明 stdout 被污染了
+            got[d.get("id")] = d
+        add("PASS" if len(lines) == 5 else "FAIL", f"MCP 响应行数 {len(lines)}/5（通知不回）")
+        add("PASS" if all(isinstance(x, dict) and x.get("jsonrpc") == "2.0" for x in got.values())
+            else "FAIL", "每行都是合法 JSON-RPC 2.0")
+        init = got.get(1, {}).get("result", {})
+        add("PASS" if init.get("serverInfo", {}).get("name") == "agent-browser" else "FAIL",
+            f"MCP initialize 返回 serverInfo={init.get('serverInfo')}")
+        tools = got.get(2, {}).get("result", {}).get("tools", [])
+        add("PASS" if len(tools) == 10 else "FAIL", f"MCP tools/list 返回 {len(tools)} 个工具")
+        doc = got.get(3, {}).get("result", {})
+        add("PASS" if doc and doc.get("isError") is False else "FAIL",
+            f"MCP 调 doctor：isError={doc.get('isError')}")
+        bad = got.get(4, {})
+        add("PASS" if bad.get("error", {}).get("code") == -32602 else "FAIL",
+            f"未知工具返回 -32602（实际 {bad.get('error')}）")
+        add("PASS" if "result" in got.get(5, {}) else "FAIL", "ping 有响应")
+    finally:
+        with contextlib.suppress(Exception):
+            p.stdin.close()
+        with contextlib.suppress(Exception):
+            p.wait(timeout=15)
+        with contextlib.suppress(Exception):
+            p.kill()
+    add("PASS" if p.returncode == 0 else "FAIL", f"MCP 关 stdin 后正常退出（rc={p.returncode}）")
+
+
+def check_concurrent_owners() -> None:
+    """两个 owner 并行导航：不允许拿到同一页，也不允许互相顶掉。"""
+    base = [sys.executable, str(HERE / "browser_cdp.py")]
+    url = "https://example.com/"
+    procs = {}
+    for owner in ("smoke-a", "smoke-b"):
+        procs[owner] = subprocess.Popen(base + ["nav", url, "--new", "--owner", owner],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, encoding="utf-8", cwd=str(HERE))
+    outs = {}
+    for owner, p in procs.items():
+        so, _se = p.communicate(timeout=120)
+        try:
+            outs[owner] = json.loads(so.strip().splitlines()[-1])
+        except Exception:
+            outs[owner] = {"ok": False, "error": f"bad output: {so[:120]}"}
+    ids = {o: d.get("targetId") for o, d in outs.items()}
+    both = all(d.get("ok") for d in outs.values())
+    add("PASS" if both else "FAIL", f"两个 owner 并行导航都成功（{ {o: d.get('ok') for o, d in outs.items()} }）")
+    add("PASS" if len(set(ids.values())) == 2 and None not in ids.values() else "FAIL",
+        f"并行导航拿到不同页（{ids}）")
+    for owner in outs:
+        with contextlib.suppress(Exception):
+            subprocess.run(base + ["close", "--owner", owner], capture_output=True, timeout=60)
+
+
 def main() -> int:
     check_compile()
     check_configs()
@@ -422,8 +553,14 @@ def main() -> int:
     doctor = check_doctor()
     check_pure()
     check_owner()
+    check_locks()
+    check_mcp()
     check_harvest_fake()
     check_harvest_behaviour(doctor)
+    if doctor.get("cdp") == "up":
+        check_concurrent_owners()
+    else:
+        add("SKIP", "并发 owner 检查：CDP 没起")
 
     fails = [m for lv, m in results if lv == "FAIL"]
     warns = [m for lv, m in results if lv == "WARN"]

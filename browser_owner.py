@@ -134,15 +134,35 @@ def list_owners(endpoint: str) -> dict:
 
 
 # ------------------------------------------------------------------ 锁
+#
+# 两级：
+#   · endpoint_lock —— 只保护「选页 / 认领 / 写归属」这一小段，防两个调用同时挑中同一页；
+#   · op_lock(key)  —— 保护一段完整操作（同一个页、或全局的 "download"），
+#     保证「导航→读→取」期间没有第二个调用插进来。
+# 分开是因为导航本身可能几十秒，把选页锁扩成操作锁会让整个端点串行化。
+
+_LOCK_BAD = re.compile(r"[^0-9A-Za-z._-]+")
+
+
+def _lock_filename(key: str) -> str:
+    k = _LOCK_BAD.sub("_", (key or "").strip()).strip(".") or "lock"
+    return k[:80] + ".lock"
+
+
+def _lock_dir() -> str:
+    return os.path.join(state_root(), "locks")
+
+
+def op_lock_path(endpoint: str, key: str) -> str:
+    return os.path.join(_lock_dir(), endpoint_slug(endpoint), _lock_filename(key))
+
 
 if sys.platform == "win32":
     @contextlib.contextmanager
-    def endpoint_lock(endpoint: str, timeout: float = 30.0, poll: float = 0.1):
-        """对该端点独占加锁。timeout<=0 表示无限等。"""
+    def _file_lock(path: str, what: str, timeout: float, poll: float):
         import msvcrt
-        d = _owner_dir(endpoint)
-        os.makedirs(d, exist_ok=True)
-        f = open(_lock_path(endpoint), "a+b")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "a+b")
         end = None if timeout <= 0 else time.time() + timeout
         try:
             while True:
@@ -152,8 +172,7 @@ if sys.platform == "win32":
                     break
                 except OSError:
                     if end is not None and time.time() >= end:
-                        raise OwnerLockTimeout(
-                            f"endpoint {endpoint} busy: 等了 {timeout:.0f}s 仍被别的 agent 占着")
+                        raise OwnerLockTimeout(f"{what} busy: 等了 {timeout:.0f}s 仍被占着")
                     time.sleep(poll)
             try:
                 yield
@@ -167,11 +186,10 @@ if sys.platform == "win32":
             f.close()
 else:
     @contextlib.contextmanager
-    def endpoint_lock(endpoint: str, timeout: float = 30.0, poll: float = 0.1):
+    def _file_lock(path: str, what: str, timeout: float, poll: float):
         import fcntl
-        d = _owner_dir(endpoint)
-        os.makedirs(d, exist_ok=True)
-        f = open(_lock_path(endpoint), "a+b")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "a+b")
         end = None if timeout <= 0 else time.time() + timeout
         try:
             while True:
@@ -180,8 +198,7 @@ else:
                     break
                 except OSError:
                     if end is not None and time.time() >= end:
-                        raise OwnerLockTimeout(
-                            f"endpoint {endpoint} busy: 等了 {timeout:.0f}s 仍被别的 agent 占着")
+                        raise OwnerLockTimeout(f"{what} busy: 等了 {timeout:.0f}s 仍被占着")
                     time.sleep(poll)
             try:
                 yield
@@ -190,6 +207,16 @@ else:
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         finally:
             f.close()
+
+
+def endpoint_lock(endpoint: str, timeout: float = 30.0, poll: float = 0.1):
+    """选页窗口锁。timeout<=0 表示无限等。"""
+    return _file_lock(_lock_path(endpoint), f"endpoint {endpoint}", timeout, poll)
+
+
+def op_lock(endpoint: str, key: str, timeout: float = 180.0, poll: float = 0.1):
+    """完整操作锁。key 用 targetId（同页串行）或 "download"（下载全局串行）。"""
+    return _file_lock(op_lock_path(endpoint, key), f"op {key}", timeout, poll)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -123,13 +124,25 @@ def proxy_connect_ok(host: str, port: int, proxy_port: int = PROXY_PORT,
 
 class CDP:
     def __init__(self, ws_url: str, max_size: int = 512 * 1024 * 1024):
+        import threading
         import websocket  # 延迟导入：没装时给出可读报错
         self.ws = websocket.create_connection(
             ws_url, timeout=30, suppress_origin=True, max_size=max_size)
         self.n = 0
+        # 一个连接同一时刻只能有一个 call：send/recv 不是线程安全的，
+        # 两个线程同时 recv 会把对方的响应读走。超时后整个连接作废。
+        self._lock = threading.RLock()
+        self.dead = None
 
     def call(self, method: str, params: dict | None = None,
              session: str | None = None, timeout: float = 90) -> dict:
+        if self.dead:
+            return {"__err__": f"connection abandoned: {self.dead}"}
+        with self._lock:
+            return self._call(method, params, session, timeout)
+
+    def _call(self, method: str, params: dict | None,
+              session: str | None, timeout: float) -> dict:
         self.n += 1
         mid = self.n
         msg = {"id": mid, "method": method, "params": params or {}}
@@ -153,6 +166,11 @@ class CDP:
                 if "error" in d:
                     return {"__err__": d["error"]}
                 return d.get("result", {})
+        # 超时：流里还挂着这条的响应，继续复用会把下一次 recv 读到它。
+        # 直接作废连接（上层会关掉）；下一个调用重新开连接。
+        self.dead = f"timeout {method}"
+        with contextlib.suppress(Exception):
+            self.ws.close()
         return {"__err__": f"timeout {method}"}
 
     def js(self, sid: str, expr: str, timeout: float = 60):
@@ -172,6 +190,11 @@ class CDP:
 
 def _owner_arg(args) -> str:
     return _owner.normalize_owner(getattr(args, "owner", None) or _owner.current_owner())
+
+
+def _page_op_lock(endpoint: str, target_id: str | None, timeout: float = 180.0):
+    """同一个页上的完整操作串行化：导航/求值/取字节期间不许别人插进来。"""
+    return _owner.op_lock(endpoint, "page-" + (target_id or "none"), timeout=timeout)
 
 
 def open_session(endpoint: str, target_id: str | None, create: bool,
@@ -279,6 +302,9 @@ def cmd_doctor(args) -> int:
         okp, p_info = proxy_connect_ok("www.google.com", 443)
         rec["google_via_proxy"] = okp
         rec["proxy_handshake"] = p_info
+    # PAC/代理不可用只是降级：CDP 起来了就算成功，别把「起得来但外网不好走」
+    # 和「根本没起来」混成同一个失败码（launch 会把这里的返回值直接透出去）。
+    rec["degraded"] = rec.get("proxy_listening") != "listening"
     _json_out(rec)
     return 0 if rec.get("cdp") == "up" else 2
 
@@ -306,11 +332,12 @@ def cmd_close(args) -> int:
         return 0
     cdp, sid, tid, created, owner = open_session(args.endpoint, target, create=False, owner=me)
     try:
-        r = cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
-        if _owner.read_worktab(args.endpoint, owner) == tid:
-            _owner.write_worktab(args.endpoint, None, owner)
-        _json_out({"ok": "__err__" not in r, "owner": owner, "closed": tid})
-        return 0 if "__err__" not in r else 2
+        with _page_op_lock(args.endpoint, tid):
+            r = cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
+            if _owner.read_worktab(args.endpoint, owner) == tid:
+                _owner.write_worktab(args.endpoint, None, owner)
+            _json_out({"ok": "__err__" not in r, "owner": owner, "closed": tid})
+            return 0 if "__err__" not in r else 2
     finally:
         cdp.close()
 
@@ -340,23 +367,28 @@ def cmd_nav(args) -> int:
     cdp, sid, tid, created, owner = open_session(
         args.endpoint, args.tab, create=getattr(args, "new", False), owner=me)
     try:
-        nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
-        nav_err = nav.get("__err__") or nav.get("errorText")
-        state = wait_ready(cdp, sid) if not nav_err else "aborted"
-        title = cdp.js(sid, "document.title") or ""
-        href = cdp.js(sid, "location.href") or ""
-        rec = {"ok": not nav_err, "owner": owner, "targetId": tid, "created": created,
-               "readyState": state, "title": title[:120], "url": href[:200]}
-        if nav.get("errorText"):  # 网络层失败时唯一可靠的原因（chrome-error:// 页读不到文本）
-            rec["errorText"] = nav["errorText"]
-        if nav.get("__err__"):    # 超时 / 协议错误：旧版会误判成成功
-            rec["navigate_error"] = nav["__err__"]
-        if nav_err:
-            rec["error"] = nav_err
-        _json_out(rec)
-        return 0 if rec["ok"] else 2
+        with _page_op_lock(args.endpoint, tid):
+            return _nav_locked(args, cdp, sid, tid, created, owner)
     finally:
         close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
+
+
+def _nav_locked(args, cdp, sid, tid, created, owner) -> int:
+    nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
+    nav_err = nav.get("__err__") or nav.get("errorText")
+    state = wait_ready(cdp, sid) if not nav_err else "aborted"
+    title = cdp.js(sid, "document.title") or ""
+    href = cdp.js(sid, "location.href") or ""
+    rec = {"ok": not nav_err, "owner": owner, "targetId": tid, "created": created,
+           "readyState": state, "title": title[:120], "url": href[:200]}
+    if nav.get("errorText"):  # 网络层失败时唯一可靠的原因（chrome-error:// 页读不到文本）
+        rec["errorText"] = nav["errorText"]
+    if nav.get("__err__"):    # 超时 / 协议错误：旧版会误判成成功
+        rec["navigate_error"] = nav["__err__"]
+    if nav_err:
+        rec["error"] = nav_err
+    _json_out(rec)
+    return 0 if rec["ok"] else 2
 
 
 def cmd_eval(args) -> int:
@@ -370,16 +402,27 @@ def cmd_eval(args) -> int:
     cdp, sid, tid, created, owner = open_session(
         args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
     try:
-        r = cdp.call("Runtime.evaluate",
-                     {"expression": expr, "awaitPromise": True, "returnByValue": True},
-                     sid, timeout=args.timeout)
-        if "__err__" in r:
-            _json_out({"ok": False, "owner": owner, "error": r["__err__"]})
-            return 2
-        res = r.get("result", {})
-        _json_out({"ok": True, "owner": owner, "targetId": tid, "type": res.get("type"),
-                   "value": res.get("value"), "description": res.get("description")})
-        return 0
+        with _page_op_lock(args.endpoint, tid):
+            r = cdp.call("Runtime.evaluate",
+                         {"expression": expr, "awaitPromise": True, "returnByValue": True},
+                         sid, timeout=args.timeout)
+            if "__err__" in r:
+                _json_out({"ok": False, "owner": owner, "error": r["__err__"]})
+                return 2
+            if r.get("exceptionDetails"):
+                # JS 自己的异常走 exceptionDetails，不是协议 error：
+                # 以前会被当成 ok:true，agent 会以为操作成功
+                det = r["exceptionDetails"]
+                exc = det.get("exception") or {}
+                _json_out({"ok": False, "owner": owner, "targetId": tid,
+                           "error": "javascript_exception",
+                           "message": exc.get("description") or det.get("text"),
+                           "line": det.get("lineNumber"), "column": det.get("columnNumber")})
+                return 2
+            res = r.get("result", {})
+            _json_out({"ok": True, "owner": owner, "targetId": tid, "type": res.get("type"),
+                       "value": res.get("value"), "description": res.get("description")})
+            return 0
     finally:
         close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
@@ -405,35 +448,36 @@ def cmd_fetch(args) -> int:
     cdp, sid, tid, created, owner = open_session(
         args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
     try:
-        if args.nav:
-            cdp.call("Page.navigate", {"url": args.nav}, sid, timeout=70)
-            wait_ready(cdp, sid)
-        expr = FETCH_JS.replace("URL_ARG", json.dumps(args.url))
-        v = cdp.js(sid, expr, timeout=args.timeout)
-        try:
-            d = json.loads(v or "{}")
-        except Exception:
-            d = {"err": f"bad json: {str(v)[:120]}"}
-        if d.get("err"):
-            _json_out({"ok": False, "owner": owner, "error": d["err"]})
-            return 2
-        data = base64.b64decode(d.get("b64") or "")
-        meta = {"ok": True, "owner": owner, "targetId": tid, "http_status": d.get("s"),
-                "content_type": d.get("ct"), "bytes": len(data)}
-        if data[:4] != b"%PDF":
-            meta["ok"] = False
-            meta["error"] = "not_pdf"
-            meta["head_hex"] = data[:16].hex()
+        with _page_op_lock(args.endpoint, tid):
+            if args.nav:
+                cdp.call("Page.navigate", {"url": args.nav}, sid, timeout=70)
+                wait_ready(cdp, sid)
+            expr = FETCH_JS.replace("URL_ARG", json.dumps(args.url))
+            v = cdp.js(sid, expr, timeout=args.timeout)
+            try:
+                d = json.loads(v or "{}")
+            except Exception:
+                d = {"err": f"bad json: {str(v)[:120]}"}
+            if d.get("err"):
+                _json_out({"ok": False, "owner": owner, "error": d["err"]})
+                return 2
+            data = base64.b64decode(d.get("b64") or "")
+            meta = {"ok": True, "owner": owner, "targetId": tid, "http_status": d.get("s"),
+                    "content_type": d.get("ct"), "bytes": len(data)}
+            if data[:4] != b"%PDF":
+                meta["ok"] = False
+                meta["error"] = "not_pdf"
+                meta["head_hex"] = data[:16].hex()
+                _json_out(meta)
+                return 2
+            out = args.out or os.path.join(os.getcwd(), "fetched.pdf")
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(data)
+            meta["saved"] = os.path.abspath(out)
+            meta["md5"] = hashlib.md5(data).hexdigest()
             _json_out(meta)
-            return 2
-        out = args.out or os.path.join(os.getcwd(), "fetched.pdf")
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        with open(out, "wb") as f:
-            f.write(data)
-        meta["saved"] = os.path.abspath(out)
-        meta["md5"] = hashlib.md5(data).hexdigest()
-        _json_out(meta)
-        return 0
+            return 0
     finally:
         close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
@@ -584,108 +628,26 @@ def cmd_harvest(args) -> int:
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
     max_bytes = max(0, int(args.max_bytes))
-    default_name = (re.sub(r"[^0-9A-Za-z._-]+", "_", args.url.split("?")[0])[-60:] or "download") + ".pdf"
+    # 默认名跟着 URL 的扩展名走：以前一律补 .pdf，下载 .zip/.docx 会变成 x.zip.pdf。
+    # 认不出扩展名时留空，让交付时用浏览器给的原名。
+    _path = args.url.split("?")[0].split("#")[0]
+    _ext = os.path.splitext(_path)[1].lower()
+    if not re.fullmatch(r"\.[0-9a-z]{1,10}", _ext):
+        _ext = ""
+    default_name = (re.sub(r"[^0-9A-Za-z._-]+", "_", _path)[-60:] or "download") + _ext
     name = sanitize_name(args.name, default_name) if args.name else default_name
     stash = tempfile.mkdtemp(prefix="pi-cdp-stash-")
     cdp = sid = tid = created = owner = None
     try:
         cdp, sid, tid, created, owner = open_session(
             args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
-        # 顺序是硬的：必须在任何会触发下载的动作之前设好下载目录。
-        # 直链 PDF 的 Page.navigate 会立刻返回 isDownload=True 并落盘，
-        # 若先导航再 setDownloadBehavior，文件已进默认 Downloads，
-        # out_dir 永远等不到新文件（2026-11-09 Chrome/Edge 156 实测）。
-        # 下载先进私有暂存目录，校验通过才搬进 out_dir（不写半成品）。
-        before = {}
-        r = cdp.call("Browser.setDownloadBehavior",
-                     {"behavior": "allow", "downloadPath": stash, "eventsEnabled": True})
-        if "__err__" in r:
-            _json_out({"ok": False, "error": r["__err__"]})
-            return 2
-        nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
-        state = wait_ready(cdp, sid)
-        time.sleep(args.settle)
-        # 直链附件：上一步已下载完（isDownload=True）；内联 PDF / 中间页
-        # （isDownload=False）再用页面内 <a download> 强制原生下载。
-        if not nav.get("isDownload"):
-            js = ("(()=>{const a=document.createElement('a');a.href=location.href;"
-                  "a.download=%s;document.body.appendChild(a);a.click();return location.href;})()"
-                  % json.dumps(name))
-            cdp.js(sid, js, timeout=20)
-        url_base = os.path.basename(args.url.split("?")[0]) or ""
-        prefer = [x for x in (name, url_base) if x]
-        rec = {"owner": owner, "targetId": tid, "readyState": state,
-               "navigate_isDownload": bool(nav.get("isDownload")),
-               "out_dir": out_dir, "maxBytes": max_bytes,
-               "staged": True, "atomic": False, "delivered": None}
-        got = None
-        end = time.time() + args.timeout
-        while time.time() < end:
-            cur = _snap(stash)
-            total = sum(v[0] for v in cur.values())
-            if max_bytes and total > max_bytes:
-                for f in os.listdir(stash):
-                    try:
-                        os.unlink(os.path.join(stash, f))
-                    except OSError:
-                        pass
-                rec.update({"ok": False, "error": "E_DOWNLOAD_TOO_LARGE",
-                            "bytesSeen": total, "stagedCleaned": True})
-                _json_out(rec)
-                return 2
-            ready = [f for f in cur
-                     if not f.lower().endswith((".crdownload", ".tmp"))]
-            if ready:
-                cand = [f for f in prefer if f in ready]
-                if not cand:
-                    pool = [f for f in ready if f.lower().endswith(
-                        (".pdf", ".zip", ".bin", ".html", ".htm", ".doc", ".docx",
-                         ".xls", ".xlsx", ".csv", ".txt"))] or ready
-                    cand = sorted(pool, key=lambda f: (-cur[f][0], f))
-                got = os.path.join(stash, cand[0])
-                # 等大小稳定：有的站点直接写正式名（没有 .crdownload），
-                # 早一步校验会把半成品当成成品。
-                prev = -1
-                for _ in range(20):
-                    try:
-                        cur_size = os.path.getsize(got)
-                    except OSError:
-                        break
-                    if cur_size == prev:
-                        break
-                    prev = cur_size
-                    time.sleep(0.15)
-                break
-            time.sleep(0.5)
-        if not got:
-            rec["error"] = "download_not_observed"
-            _json_out(rec)
-            return 2
-
-        # 1) 校验（大小 / 魔数 / sha256），不通过就丢，绝不进 out_dir
-        check = validate_file(got, max_bytes)
-        rec.update({"type": check.get("type"), "typeMatchesExt": check.get("typeMatchesExt"),
-                    "sha256": check.get("sha256"), "headHex": check.get("headHex"),
-                    "headBytesRead": check.get("headBytesRead"), "bytes": check.get("bytes")})
-        if not check.get("ok"):
-            rec.update({"ok": False, "error": check.get("error"), "stagedCleaned": True})
-            _json_out(rec)
-            return 2
-
-        # 2) 交付：同卷 rename，失败走 .pi-part + rename
-        try:
-            delivered, atomic = _deliver(got, out_dir, name)
-        except Exception as e:
-            rec.update({"ok": False, "error": f"deliver_failed: {type(e).__name__}: {e}",
-                        "stagedCleaned": True})
-            _json_out(rec)
-            return 2
-        rec.update({"ok": True, "file": delivered, "delivered": delivered,
-                    "atomic": atomic, "pdf": check.get("type") == "pdf"})
-        if os.path.basename(delivered) != name:
-            rec["name_note"] = "kept original name: target existed before delivery"
-        _json_out(rec)
-        return 0
+        with contextlib.ExitStack() as _locks:
+            # 页面锁：同一个页上不许别的调用插进来；
+            # 下载锁：Browser.setDownloadBehavior 是浏览器级全局设置，跨 owner 也要串行。
+            _locks.enter_context(_page_op_lock(args.endpoint, tid))
+            _locks.enter_context(_owner.op_lock(args.endpoint, "download",
+                                                timeout=args.timeout + 120))
+            return _harvest_locked(args, cdp, sid, tid, owner, stash, out_dir, max_bytes, name)
     finally:
         try:
             if cdp is not None:
@@ -695,6 +657,110 @@ def cmd_harvest(args) -> int:
         shutil.rmtree(stash, ignore_errors=True)
         if cdp is not None:
             close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
+
+
+def _harvest_locked(args, cdp, sid, tid, owner, stash, out_dir, max_bytes, name) -> int:
+    # 顺序是硬的：必须在任何会触发下载的动作之前设好下载目录。
+    # 直链 PDF 的 Page.navigate 会立刻返回 isDownload=True 并落盘，
+    # 若先导航再 setDownloadBehavior，文件已进默认 Downloads，
+    # out_dir 永远等不到新文件（2026-11-09 Chrome/Edge 156 实测）。
+    # 下载先进私有暂存目录，校验通过才搬进 out_dir（不写半成品）。
+    before = {}
+    r = cdp.call("Browser.setDownloadBehavior",
+                 {"behavior": "allow", "downloadPath": stash, "eventsEnabled": True})
+    if "__err__" in r:
+        _json_out({"ok": False, "error": r["__err__"]})
+        return 2
+    nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
+    nav_err = nav.get("__err__") or nav.get("errorText")
+    if nav_err and not nav.get("isDownload"):
+        # 导航都没成，旧页面上的 <a download> 只会把当前页再下一次
+        _json_out({"ok": False, "owner": owner, "targetId": tid, "error": "nav_failed",
+                   "detail": nav_err, "out_dir": out_dir, "delivered": None})
+        return 2
+    state = wait_ready(cdp, sid)
+    time.sleep(args.settle)
+    # 直链附件：上一步已下载完（isDownload=True）；内联 PDF / 中间页
+    # （isDownload=False）再用页面内 <a download> 强制原生下载。
+    if not nav.get("isDownload"):
+        js = ("(()=>{const a=document.createElement('a');a.href=location.href;"
+              "a.download=%s;document.body.appendChild(a);a.click();return location.href;})()"
+              % json.dumps(name))
+        cdp.js(sid, js, timeout=20)
+    url_base = os.path.basename(args.url.split("?")[0]) or ""
+    prefer = [x for x in (name, url_base) if x]
+    rec = {"owner": owner, "targetId": tid, "readyState": state,
+           "navigate_isDownload": bool(nav.get("isDownload")),
+           "out_dir": out_dir, "maxBytes": max_bytes,
+           "staged": True, "atomic": False, "delivered": None}
+    got = None
+    end = time.time() + args.timeout
+    while time.time() < end:
+        cur = _snap(stash)
+        total = sum(v[0] for v in cur.values())
+        if max_bytes and total > max_bytes:
+            for f in os.listdir(stash):
+                try:
+                    os.unlink(os.path.join(stash, f))
+                except OSError:
+                    pass
+            rec.update({"ok": False, "error": "E_DOWNLOAD_TOO_LARGE",
+                        "bytesSeen": total, "stagedCleaned": True})
+            _json_out(rec)
+            return 2
+        ready = [f for f in cur
+                 if not f.lower().endswith((".crdownload", ".tmp"))]
+        if ready:
+            cand = [f for f in prefer if f in ready]
+            if not cand:
+                pool = [f for f in ready if f.lower().endswith(
+                    (".pdf", ".zip", ".bin", ".html", ".htm", ".doc", ".docx",
+                     ".xls", ".xlsx", ".csv", ".txt"))] or ready
+                cand = sorted(pool, key=lambda f: (-cur[f][0], f))
+            got = os.path.join(stash, cand[0])
+            # 等大小稳定：有的站点直接写正式名（没有 .crdownload），
+            # 早一步校验会把半成品当成成品。
+            prev = -1
+            for _ in range(20):
+                try:
+                    cur_size = os.path.getsize(got)
+                except OSError:
+                    break
+                if cur_size == prev:
+                    break
+                prev = cur_size
+                time.sleep(0.15)
+            break
+        time.sleep(0.5)
+    if not got:
+        rec["error"] = "download_not_observed"
+        _json_out(rec)
+        return 2
+
+    # 1) 校验（大小 / 魔数 / sha256），不通过就丢，绝不进 out_dir
+    check = validate_file(got, max_bytes)
+    rec.update({"type": check.get("type"), "typeMatchesExt": check.get("typeMatchesExt"),
+                "sha256": check.get("sha256"), "headHex": check.get("headHex"),
+                "headBytesRead": check.get("headBytesRead"), "bytes": check.get("bytes")})
+    if not check.get("ok"):
+        rec.update({"ok": False, "error": check.get("error"), "stagedCleaned": True})
+        _json_out(rec)
+        return 2
+
+    # 2) 交付：同卷 rename，失败走 .pi-part + rename
+    try:
+        delivered, atomic = _deliver(got, out_dir, name)
+    except Exception as e:
+        rec.update({"ok": False, "error": f"deliver_failed: {type(e).__name__}: {e}",
+                    "stagedCleaned": True})
+        _json_out(rec)
+        return 2
+    rec.update({"ok": True, "file": delivered, "delivered": delivered,
+                "atomic": atomic, "pdf": check.get("type") == "pdf"})
+    if os.path.basename(delivered) != name:
+        rec["name_note"] = "kept original name: target existed before delivery"
+    _json_out(rec)
+    return 0
 
 
 def cmd_check(args) -> int:

@@ -9,40 +9,42 @@
   · 坏 JSON → -32700；未知方法 → -32601；参数不合法 → -32602；
   · 任何内部异常都收敛成错误响应，进程不崩。
 
-归属（owner）：
-  · 默认取 initialize 时客户端自报的 clientInfo.name（pi 会报 "pi"），
-    没有就取环境变量 BROWSER_OWNER，再没有就是 "default"；
-  · 每个工具都可传 `owner` 覆盖，便于同一 agent 开多个独立标签域；
-  · 状态在 %USERPROFILE%\\browser-state\\owners\\<端点>\\<owner>.json。
+为什么每个工具调用都起一个子进程（2026-12-02 改造）：
+  · Python 线程杀不掉，超时后它还在动浏览器；
+  · `contextlib.redirect_stdout` 改的是进程级 sys.stdout，后台线程没退出时
+    MCP 主线程写响应会被导向那个 StringIO，stdio 协议就乱了。
+  改成 subprocess + `subprocess.run(timeout=)`：超时真杀，stdout 天然隔离，
+  顺带不必再摆弄 sys.argv / 环境变量。代价是每次调用多一次 Python 启动（约 0.15 s）。
 
-工具：doctor / launch / tabs / nav / eval / fetch / harvest / check / close / quit。
-真正的实现在同目录的 browser_cdp.py（CLI 与 MCP 共用一份，不复制逻辑）。
+归属（owner）优先级：工具参数 owner > 环境变量 BROWSER_OWNER > initialize 的
+clientInfo.name > "default"。clientInfo.name 只是「客户端实现名」，多个 pi 实例会撞车，
+真正需要区分身份时用环境变量或显式参数。owner 是协作标签，不是安全隔离：
+tabs 能看全部页，`--tab` 能接管别人的页，quit 能关整个浏览器。
 """
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
+import subprocess
 import sys
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-
-import browser_cdp as B  # noqa: E402
-import browser_owner as O  # noqa: E402
+CLI = os.path.join(HERE, "browser_cdp.py")
+LAUNCH = {"edge": os.path.join(HERE, "debug_browser.py"),
+          "chrome": os.path.join(HERE, "chrome", "debug_browser.py")}
 
 SERVER_NAME = "agent-browser"
-SERVER_VERSION = "1.0.0"
-LATEST_PROTOCOL_VERSION = "2025-11-25"
-SUPPORTED_PROTOCOL_VERSIONS = [LATEST_PROTOCOL_VERSION, "2025-06-18", "2025-03-26", "2024-11-05"]
+SERVER_VERSION = "1.1.0"
+LATEST_PROTOCOL_VERSION = "2026-07-28"
+SUPPORTED_PROTOCOL_VERSIONS = [LATEST_PROTOCOL_VERSION, "2025-11-25", "2025-06-18",
+                               "2025-03-26", "2024-11-05"]
+MAX_BYTES_CAP = 64 << 20  # MCP 层硬上限：文档说「只能往小调」就真拦住
 
-STATE = {"owner": None, "client": None, "initialized": False}
+STATE = {"owner": None, "client": None}
 
-# 单个工具的最长执行秒数。harvest 要等浏览器下载，给足余量。
+# 单个工具的最长执行秒数（子进程会被真杀掉）。harvest 要等浏览器下载，给足余量。
 TOOL_TIMEOUT = {
     "doctor": 40, "launch": 120, "tabs": 30, "nav": 100, "eval": 70,
     "fetch": 160, "harvest": 200, "check": 60, "close": 40, "quit": 40,
@@ -57,152 +59,158 @@ def log(*args):
         pass
 
 
-# ------------------------------------------------------------------ 参数骨架
-
-def _ns(**kw):
-    """browser_cdp 的 cmd_* 按 argparse Namespace 取值，这里补齐全字段。"""
-    base = dict(endpoint=None, owner=None, tab=None, new=False, close=False,
-                url=None, expr=None, file=None, timeout=None, out=None, nav=None,
-                out_dir=None, name=None, max_bytes=None, settle=None, files=None)
-    base.update(kw)
-    return type("Args", (), base)()
-
-
 def _endpoint(args: dict) -> str:
     return (args.get("endpoint") or os.environ.get("BROWSER_CDP")
-            or B.DEFAULT_ENDPOINT).rstrip("/")
+            or "http://127.0.0.1:9225").rstrip("/")
 
 
 def _owner_for(args: dict) -> str:
+    import browser_owner as O
     return O.normalize_owner(args.get("owner") or STATE["owner"] or O.current_owner())
 
 
-def _run(fn, ns) -> dict:
-    """跑一个 cmd_*：捕获它打到 stdout 的那行 JSON，返回 {ok, exit, data|text}。"""
-    buf = io.StringIO()
-    rc = 2
-    with contextlib.redirect_stdout(buf):
-        try:
-            rc = fn(ns)
-        except Exception as e:
-            rc = 2
-            buf = io.StringIO(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"},
-                                        ensure_ascii=False))
-    text = buf.getvalue().strip()
+def _run_cli(argv: list, timeout: float, env_extra: dict | None = None) -> dict:
+    """跑 CLI 子进程；超时就杀。返回 {exit, data, text, stderr}。"""
+    env = dict(os.environ)
+    env["BROWSER_OWNER"] = _owner_for({})
+    if env_extra:
+        env.update(env_extra)
+    try:
+        p = subprocess.run([sys.executable, *argv], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           cwd=HERE, env=env)
+    except subprocess.TimeoutExpired as e:
+        err = {"ok": False, "error": f"timeout after {timeout:.0f}s",
+               "hint": "子进程已杀；页面可能停在半途，必要时用 tabs 看一眼"}
+        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        return {"exit": 2, "data": err, "text": json.dumps(err, ensure_ascii=False),
+                "stderr": out[-800:]}
+    text = (p.stdout or "").strip()
     data = None
     try:
-        data = json.loads(text)
+        data = json.loads(text.splitlines()[-1]) if text else None
     except Exception:
         data = None
-    return {"exit": rc, "data": data, "text": text}
+    if data is None and p.returncode != 0:
+        data = {"ok": False, "error": (p.stderr or text or "no output").strip()[-600:]}
+        text = json.dumps(data, ensure_ascii=False)
+    return {"exit": p.returncode, "data": data, "text": text, "stderr": (p.stderr or "")[-600:]}
 
 
-# ------------------------------------------------------------------ 各工具
+# ------------------------------------------------------------------ 参数 → argv
 
-def tool_doctor(args: dict) -> dict:
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args))
-    return _run(B.cmd_doctor, ns)
+def _argv(args: dict, cmd: str, *rest) -> list:
+    argv: list = [CLI]
+    if args.get("endpoint"):
+        argv += ["--endpoint", args["endpoint"]]
+    argv += [cmd, *[str(x) for x in rest], "--owner", _owner_for(args)]
+    return argv
 
 
-def tool_launch(args: dict) -> dict:
-    """起调试浏览器。engine=edge|chrome；重复启动会复用已在跑的实例。"""
+def tool_doctor(args):
+    return _run_cli(_argv(args, "doctor"), TOOL_TIMEOUT["doctor"])
+
+
+def tool_launch(args):
     engine = (args.get("engine") or "edge").strip().lower()
-    if engine not in ("edge", "chrome"):
-        return {"exit": 2, "data": {"ok": False, "error": f"engine 只能是 edge 或 chrome，收到 {engine}"},
-                "text": ""}
-    os.environ["BROWSER_ENGINE"] = engine
-    for mod in ("debug_browser",):
-        sys.modules.pop(mod, None)
-    saved_argv = sys.argv
-    saved_engine = os.environ.get("BROWSER_ENGINE")
-    os.environ["BROWSER_ENGINE"] = engine
-    sys.argv = [os.path.join(HERE, "debug_browser.py"), "launch"]
-    buf = io.StringIO()
-    try:
-        import debug_browser as D  # 延迟导入：切引擎时重载
-        with contextlib.redirect_stdout(buf):
-            rc = D.main()
-    except Exception as e:
-        rc = 2
-        buf.write(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
-    finally:
-        sys.argv = saved_argv
-        if saved_engine is None:
-            os.environ.pop("BROWSER_ENGINE", None)
-        else:
-            os.environ["BROWSER_ENGINE"] = saved_engine
-    text = buf.getvalue().strip()
-    data = None
-    with contextlib.suppress(Exception):
-        data = json.loads(text)
-    return {"exit": rc, "data": data, "text": text}
+    if engine not in LAUNCH:
+        raise ValueError(f"engine 只能是 edge 或 chrome，收到 {engine}")
+    return _run_cli([LAUNCH[engine], "launch"], TOOL_TIMEOUT["launch"],
+                    env_extra={"BROWSER_ENGINE": engine})
 
 
-def tool_tabs(args: dict) -> dict:
-    return _run(B.cmd_tabs, _ns(endpoint=_endpoint(args), owner=_owner_for(args)))
+def tool_tabs(args):
+    return _run_cli(_argv(args, "tabs"), TOOL_TIMEOUT["tabs"])
 
 
-def tool_nav(args: dict) -> dict:
+def tool_nav(args):
     url = args.get("url")
     if not url:
         raise ValueError("url 必填")
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args), url=url,
-             tab=args.get("tab"), new=bool(args.get("new")),
-             close=bool(args.get("close_after")))
-    return _run(B.cmd_nav, ns)
+    rest = [url]
+    if args.get("tab"):
+        rest += ["--tab", args["tab"]]
+    if args.get("new"):
+        rest.append("--new")
+    if args.get("close_after"):
+        rest.append("--close")
+    return _run_cli(_argv(args, "nav", *rest), TOOL_TIMEOUT["nav"])
 
 
-def tool_eval(args: dict) -> dict:
-    expr = args.get("expression") or ""
-    path = args.get("file")
+def tool_eval(args):
+    expr, path = args.get("expression") or "", args.get("file")
     if not expr and not path:
         raise ValueError("expression 或 file 至少给一个")
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args), expr=expr, file=path,
-             tab=args.get("tab"), new=bool(args.get("new")),
-             close=bool(args.get("close_after")),
-             timeout=float(args.get("timeout") or 60))
-    return _run(B.cmd_eval, ns)
+    rest = ["--file", path] if path else [expr]
+    if args.get("tab"):
+        rest += ["--tab", args["tab"]]
+    if args.get("new"):
+        rest.append("--new")
+    if args.get("close_after"):
+        rest.append("--close")
+    rest += ["--timeout", str(float(args.get("timeout") or 60))]
+    return _run_cli(_argv(args, "eval", *rest), TOOL_TIMEOUT["eval"])
 
 
-def tool_fetch(args: dict) -> dict:
+def tool_fetch(args):
     url = args.get("url")
     if not url:
         raise ValueError("url 必填")
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args), url=url,
-             out=args.get("out"), nav=args.get("nav"), tab=args.get("tab"),
-             new=bool(args.get("new")), close=bool(args.get("close_after")),
-             timeout=float(args.get("timeout") or 120))
-    return _run(B.cmd_fetch, ns)
+    rest = [url]
+    if args.get("out"):
+        rest += ["--out", args["out"]]
+    if args.get("nav"):
+        rest += ["--nav", args["nav"]]
+    if args.get("tab"):
+        rest += ["--tab", args["tab"]]
+    if args.get("new"):
+        rest.append("--new")
+    if args.get("close_after"):
+        rest.append("--close")
+    rest += ["--timeout", str(float(args.get("timeout") or 120))]
+    return _run_cli(_argv(args, "fetch", *rest), TOOL_TIMEOUT["fetch"])
 
 
-def tool_harvest(args: dict) -> dict:
+def tool_harvest(args):
     url, out_dir = args.get("url"), args.get("out_dir")
     if not url or not out_dir:
         raise ValueError("url 和 out_dir 都必填")
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args), url=url, out_dir=out_dir,
-             name=args.get("name"), max_bytes=int(args.get("max_bytes") or (64 << 20)),
-             tab=args.get("tab"), new=bool(args.get("new")),
-             close=bool(args.get("close_after")),
-             settle=float(args.get("settle") or 1.5),
-             timeout=float(args.get("timeout") or 90))
-    return _run(B.cmd_harvest, ns)
+    want = int(args.get("max_bytes") or MAX_BYTES_CAP)
+    capped = min(max(1, want), MAX_BYTES_CAP)  # 硬上限，别让调用方绕过
+    rest = [url, "--out-dir", out_dir, "--max-bytes", str(capped)]
+    if args.get("name"):
+        rest += ["--name", args["name"]]
+    if args.get("tab"):
+        rest += ["--tab", args["tab"]]
+    if args.get("new"):
+        rest.append("--new")
+    if args.get("close_after"):
+        rest.append("--close")
+    if args.get("settle"):
+        rest += ["--settle", str(float(args["settle"]))]
+    if args.get("timeout"):
+        rest += ["--timeout", str(float(args["timeout"]))]
+    out = _run_cli(_argv(args, "harvest", *rest), TOOL_TIMEOUT["harvest"])
+    if capped != want:
+        with contextlib.suppress(Exception):
+            out["data"]["maxBytesCappedFrom"] = want
+    return out
 
 
-def tool_check(args: dict) -> dict:
+def tool_check(args):
     files = args.get("files") or []
     if not files:
         raise ValueError("files 必填（数组）")
-    return _run(B.cmd_check, _ns(endpoint=_endpoint(args), owner=_owner_for(args), files=files))
+    return _run_cli(_argv(args, "check", *files), TOOL_TIMEOUT["check"])
 
 
-def tool_close(args: dict) -> dict:
-    ns = _ns(endpoint=_endpoint(args), owner=_owner_for(args), tab=args.get("tab"))
-    return _run(B.cmd_close, ns)
+def tool_close(args):
+    rest = ["--tab", args["tab"]] if args.get("tab") else []
+    return _run_cli(_argv(args, "close", *rest), TOOL_TIMEOUT["close"])
 
 
-def tool_quit(args: dict) -> dict:
-    """只关这个 CDP 实例（工具自己起的那个窗口），不动用户手动开的浏览器。"""
-    return _run(B.cmd_quit, _ns(endpoint=_endpoint(args), owner=_owner_for(args)))
+def tool_quit(args):
+    return _run_cli(_argv(args, "quit"), TOOL_TIMEOUT["quit"])
 
 
 TOOLS = [
@@ -222,12 +230,13 @@ TOOLS = [
      {"type": "object", "properties": {
          "url": {"type": "string"},
          "new": {"type": "boolean", "description": "强制新开一个标签"},
-         "close_after": {"type": "boolean", "description": "干完关掉这个标签"},
+         "close_after": {"type": "boolean", "description": "干完关掉这个标签（会把工作页还原成原来那页）"},
          "tab": {"type": "string", "description": "指定 targetId（显式指定即接管归属）"},
          "owner": {"type": "string"}},
       "required": ["url"]},
      tool_nav),
-    ("eval", "在你自己的标签页里执行 JS 并返回结果（awaitPromise）。读 DOM、点按钮、填表都靠它。",
+    ("eval", "在你自己的标签页里执行 JS 并返回结果（awaitPromise）。读 DOM、点按钮、填表都靠它。"
+             "JS 抛异常时返回 isError=true、error=javascript_exception。",
      {"type": "object", "properties": {
          "expression": {"type": "string"},
          "file": {"type": "string", "description": "从文件读 JS（大段脚本用）"},
@@ -247,12 +256,13 @@ TOOLS = [
          "owner": {"type": "string"}},
       "required": ["url"]},
      tool_fetch),
-    ("harvest", "真导航 + 浏览器原生下载，暂存→校验（魔数/sha256/体积闸）→原子交付到 out_dir。",
+    ("harvest", "真导航 + 浏览器原生下载，暂存→校验（魔数/sha256/体积闸）→原子交付到 out_dir。"
+                "max_bytes 硬上限 64 MB。",
      {"type": "object", "properties": {
          "url": {"type": "string"},
          "out_dir": {"type": "string"},
          "name": {"type": "string", "description": "另存文件名（只取末段，非法字符会被剥掉）"},
-         "max_bytes": {"type": "integer", "description": "单文件上限，默认 64MB，只能往小调"},
+         "max_bytes": {"type": "integer", "description": "单文件上限，默认且最多 64 MB"},
          "tab": {"type": "string"}, "new": {"type": "boolean"},
          "close_after": {"type": "boolean"},
          "settle": {"type": "number", "description": "导航后等待秒数，默认 1.5"},
@@ -294,33 +304,14 @@ def _result(mid, result: dict) -> None:
     _send({"jsonrpc": "2.0", "id": mid, "result": result})
 
 
-def _call_with_timeout(fn, args: dict, seconds: float) -> dict:
-    box = {}
-
-    def runner():
-        try:
-            box["out"] = fn(args)
-        except Exception as e:
-            box["out"] = {"exit": 2, "data": {"ok": False, "error": f"{type(e).__name__}: {e}"},
-                          "text": json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"},
-                                             ensure_ascii=False)}
-
-    t = threading.Thread(target=runner, daemon=True)
-    t.start()
-    t.join(seconds)
-    if "out" not in box:
-        return {"exit": 2, "data": {"ok": False, "error": f"timeout after {seconds:.0f}s"},
-                "text": json.dumps({"ok": False, "error": f"timeout after {seconds:.0f}s"},
-                                   ensure_ascii=False)}
-    return box["out"]
-
-
 def handle_initialize(mid, params: dict) -> None:
     client = (params.get("clientInfo") or {}).get("name") or ""
     STATE["client"] = client or None
-    if client:
-        STATE["owner"] = O.normalize_owner(client)
-    STATE["initialized"] = True
+    env_owner = (os.environ.get("BROWSER_OWNER") or "").strip()
+    if env_owner:
+        STATE["owner"] = env_owner
+    elif client:
+        STATE["owner"] = client
     requested = params.get("protocolVersion")
     version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else LATEST_PROTOCOL_VERSION
     _result(mid, {
@@ -330,8 +321,9 @@ def handle_initialize(mid, params: dict) -> None:
         "instructions": (
             "受控调试浏览器（Edge/Chrome + CDP）。每个 agent 有自己名下的标签页，"
             "nav/eval/fetch/harvest 默认只用自己那页，不会顶掉别人。"
-            f"当前 owner={STATE['owner'] or O.current_owner()}；"
-            f"状态目录 {O.state_root()}。纯文本抓取不要用浏览器，用 web-search。"
+            "owner 优先级：工具参数 > 环境变量 BROWSER_OWNER > 客户端名；"
+            "owner 只是协作标签，显式 tab 可接管别人的页。"
+            f"当前 owner={STATE['owner'] or 'default'}。纯文本抓取不要用浏览器，用 web-search。"
         ),
     })
 
@@ -350,21 +342,22 @@ def handle_tools_call(mid, params: dict) -> None:
     fn = TOOL_MAP.get(name)
     if not fn:
         return _error(mid, -32602, f"未知工具：{name}")
-    limit = float(os.environ.get("BROWSER_MCP_TIMEOUT") or TOOL_TIMEOUT.get(name, 90))
     started = time.time()
-    out = _call_with_timeout(fn, args, limit)
-    took = round(time.time() - started, 2)
+    try:
+        out = fn(args)
+    except Exception as e:
+        return _result(mid, {"content": [{"type": "text", "text": json.dumps(
+            {"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False)}],
+            "isError": True})
     data = out.get("data")
-    if isinstance(data, dict) and isinstance(data.get("ok"), bool):
-        ok = data["ok"]
-    else:
-        ok = out.get("exit") == 0
-    text = out.get("text") or json.dumps(data or {"ok": ok}, ensure_ascii=False)
+    ok = data["ok"] if isinstance(data, dict) and isinstance(data.get("ok"), bool) else (out.get("exit") == 0)
     if isinstance(data, dict):
-        data.setdefault("tookSeconds", took)
+        data.setdefault("tookSeconds", round(time.time() - started, 2))
         if STATE["owner"]:
             data.setdefault("serverOwner", STATE["owner"])
         text = json.dumps(data, ensure_ascii=False)
+    else:
+        text = out.get("text") or json.dumps({"ok": ok}, ensure_ascii=False)
     if len(text) > 200_000:
         text = text[:200_000] + f"\n…（截断，原长 {len(text)} 字符）"
     _result(mid, {"content": [{"type": "text", "text": text}], "isError": not ok})
@@ -384,9 +377,11 @@ def handle(msg: dict) -> None:
         return handle_tools_list(mid, params)
     if method == "tools/call":
         return handle_tools_call(mid, params)
-    if method in ("resources/list", "prompts/list"):
-        return _result(mid, {"resources": []} if method == "resources/list" else {"prompts": []})
-    if method in ("resources/templates/list",):
+    if method == "resources/list":
+        return _result(mid, {"resources": []})
+    if method == "prompts/list":
+        return _result(mid, {"prompts": []})
+    if method == "resources/templates/list":
         return _result(mid, {"resourceTemplates": []})
     _error(mid, -32601, f"Method not found: {method}")
 
@@ -395,7 +390,7 @@ def main() -> int:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):
             stream.reconfigure(encoding="utf-8")
-    log(f"{SERVER_NAME} {SERVER_VERSION} up; state={O.state_root()}")
+    log(f"{SERVER_NAME} {SERVER_VERSION} up; cli={CLI}")
     for line in sys.stdin:
         line = line.strip()
         if not line:
