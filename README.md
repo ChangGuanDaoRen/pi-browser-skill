@@ -3,6 +3,7 @@
 给 agent 用的**受控调试浏览器**：Edge 与 Chrome 共用一套编排器，独立 profile、独立调试端口，通过 CDP 操作，并以 **MCP stdio 服务**暴露给多个 agent。
 
 配套 skill 只是指针：`~/.pi/agent/skills/browser/SKILL.md`（pi 启动时加载）。
+仓库里的 `SKILL.md` 就是这份指针文件；新机器上 `cp SKILL.md ~/.pi/agent/skills/browser/` 即可。
 
 ## 来源
 
