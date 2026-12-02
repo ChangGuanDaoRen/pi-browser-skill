@@ -25,9 +25,17 @@ Chrome 136 起默认 user-data-dir 不允许开调试端口，所以实例必须
                                                  # 先设下载目录再真导航（必要时 <a download>）
   browser_cdp.py check <file> [...]              # 校验已落盘文件（魔数 / sha256）
   browser_cdp.py close [--tab <id>]              # 关掉工作页并清掉记住的 id
+  browser_cdp.py quit                            # 优雅关掉整个调试浏览器
 
-标签页策略：默认复用上次的工作页（记在 `~/.pi/agent/browser-worktab.json`），
-没有才复用当前已有页，再没有才新建；**从不无节制开新标签**。
+全局开关：`--owner <名字>`（默认取环境变量 BROWSER_OWNER，再没有就是 default）。
+所有子命令都认它，`browser_owner.py` 负责按 owner 分管状态。
+
+标签页策略（多 agent 共用同一个浏览器）：
+  1) 先复用**自己名下**记住的工作页；
+  2) 自己的页没了，就挑一个**没被任何 owner 认领**的页；
+  3) 都没有才新建。
+别的 owner 的页不会被顶掉，除非显式 `--tab <id>`（显式指定即接管归属）。
+**从不无节制开新标签。** 同名 owner 的并发调用照旧排队，靠端点锁隔离。
 """
 from __future__ import annotations
 
@@ -44,6 +52,8 @@ import tempfile
 import time
 import uuid
 import urllib.request
+
+import browser_owner as _owner
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:9225"
 PROXY_PORT = 17890  # browser-go unified port (was 7890 in the legacy suite)
@@ -125,7 +135,9 @@ class CDP:
         msg = {"id": mid, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
-        self.ws.send(json.dumps(msg))
+        # CDP 消息里可能有孤立代理字符（页面文本常带 emoji 残片），
+        # 先过一遍 ensure_ascii 转义再编码，否则 websocket 层 encode 会炸。
+        self.ws.send(json.dumps(msg, ensure_ascii=True))
         import websocket
         end = time.time() + timeout
         while time.time() < end:
@@ -158,66 +170,53 @@ class CDP:
             pass
 
 
-def _worktab_path() -> str:
-    return os.path.join(os.path.expanduser("~"), ".pi", "agent", "browser-worktab.json")
+def _owner_arg(args) -> str:
+    return _owner.normalize_owner(getattr(args, "owner", None) or _owner.current_owner())
 
 
-def _read_worktab(endpoint: str) -> str | None:
-    try:
-        return json.loads(open(_worktab_path(), encoding="utf-8").read()).get(endpoint)
-    except Exception:
-        return None
+def open_session(endpoint: str, target_id: str | None, create: bool,
+                 owner: str | None = None):
+    """返回 (cdp, session_id, target_id, created, owner)。
 
-
-def _write_worktab(endpoint: str, target_id: str | None) -> None:
-    p = _worktab_path()
-    try:
-        data = {}
-        if os.path.exists(p):
-            data = json.loads(open(p, encoding="utf-8").read()) or {}
-        if target_id:
-            data[endpoint] = target_id
-        else:
-            data.pop(endpoint, None)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-
-def open_session(endpoint: str, target_id: str | None, create: bool):
-    """返回 (cdp, session_id, target_id, created)。
-
-    target_id 为空时按这个顺序选页：记住的工作页 -> 现有页面 -> 新建。
-    create=True 才强制新建（--new）。
+    target_id 为空时按这个顺序选页：自己名下的工作页 -> 没人认领的页 -> 新建。
+    create=True 才强制新建（--new）。显式给 target_id 则直接接管归属。
     """
-    ver = http_json(endpoint, "/json/version")
-    cdp = CDP(ver["webSocketDebuggerUrl"])
-    created = False
-    if not target_id:
-        pages = [t for t in http_json(endpoint, "/json/list") if t.get("type") == "page"]
-        ids = {t["id"] for t in pages}
-        remembered = _read_worktab(endpoint)
-        if create:
-            target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
-            created = True
-        elif remembered in ids:
-            target_id = remembered
-        elif pages:
-            target_id = pages[0]["id"]
-        else:
-            target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
-            created = True
-    sid = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
-    cdp.call("Page.enable", {}, sid)
-    cdp.call("Runtime.enable", {}, sid)
-    _write_worktab(endpoint, target_id)
-    return cdp, sid, target_id, created
+    owner = _owner.normalize_owner(owner or _owner.current_owner())
+    with _owner.endpoint_lock(endpoint):
+        ver = http_json(endpoint, "/json/version")
+        cdp = CDP(ver["webSocketDebuggerUrl"])
+        created = False
+        if not target_id:
+            pages = [t for t in http_json(endpoint, "/json/list") if t.get("type") == "page"]
+            ids = {t["id"] for t in pages}
+            claimed = set(_owner.list_owners(endpoint).values())
+            remembered = _owner.read_worktab(endpoint, owner)
+            if create:
+                target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+                created = True
+            elif remembered in ids:
+                target_id = remembered
+            else:
+                free = [t["id"] for t in pages if t["id"] not in claimed]
+                if free:
+                    target_id = free[0]
+                else:
+                    target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+                    created = True
+        att = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        if "__err__" in att or "sessionId" not in att:
+            cdp.close()
+            raise RuntimeError(f"attach failed for {target_id}: {att.get('__err__') or att}"
+                               "（targetId 已失效或不是当前浏览器的页）")
+        sid = att["sessionId"]
+        cdp.call("Page.enable", {}, sid)
+        cdp.call("Runtime.enable", {}, sid)
+        _owner.write_worktab(endpoint, target_id, owner)
+    return cdp, sid, target_id, created, owner
 
 
 def close_session(cdp: CDP, target_id: str, close_tab: bool = False,
-                  endpoint: str | None = None) -> None:
+                  endpoint: str | None = None, owner: str | None = None) -> None:
     """close_tab=True 才真关页（`--close`）；否则留着给下一条命令复用。"""
     if close_tab and target_id:
         try:
@@ -225,8 +224,7 @@ def close_session(cdp: CDP, target_id: str, close_tab: bool = False,
         except Exception:
             pass
         if endpoint:
-            if _read_worktab(endpoint) == target_id:
-                _write_worktab(endpoint, None)
+            _owner.write_worktab(endpoint, None, owner)
     cdp.close()
 
 
@@ -279,39 +277,66 @@ def cmd_doctor(args) -> int:
 
 def cmd_tabs(args) -> int:
     pages = http_json(args.endpoint, "/json/list")
-    work = _read_worktab(args.endpoint)
+    me = _owner_arg(args)
+    owners = _owner.list_owners(args.endpoint)
+    by_target = {tid: who for who, tid in owners.items()}
+    work = _owner.read_worktab(args.endpoint, me)
     out = [{"id": t.get("id"), "type": t.get("type"), "title": (t.get("title") or "")[:80],
-            "url": (t.get("url") or "")[:160], "work": t.get("id") == work}
+            "url": (t.get("url") or "")[:160], "owner": by_target.get(t.get("id")),
+            "work": t.get("id") == work}
            for t in pages]
-    _json_out({"count": len(out), "work": work, "targets": out})
+    _json_out({"count": len(out), "owner": me, "work": work, "targets": out})
     return 0
 
 
 def cmd_close(args) -> int:
     """关掉工作页（或 --tab 指定的页）并清掉记住的 id。"""
-    target = args.tab or _read_worktab(args.endpoint)
+    me = _owner_arg(args)
+    target = args.tab or _owner.read_worktab(args.endpoint, me)
     if not target:
-        _json_out({"ok": True, "closed": None, "note": "没有记住的工作页"})
+        _json_out({"ok": True, "owner": me, "closed": None, "note": "没有记住的工作页"})
         return 0
-    cdp, sid, tid, created = open_session(args.endpoint, target, create=False)
+    cdp, sid, tid, created, owner = open_session(args.endpoint, target, create=False, owner=me)
     try:
         r = cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
-        _write_worktab(args.endpoint, None)
-        _json_out({"ok": "__err__" not in r, "closed": tid})
+        _owner.write_worktab(args.endpoint, None, owner)
+        _json_out({"ok": "__err__" not in r, "owner": owner, "closed": tid})
         return 0 if "__err__" not in r else 2
     finally:
         cdp.close()
 
 
+def cmd_quit(args) -> int:
+    """优雅关掉整个调试浏览器（只开着的那个 CDP 实例，不动用户自己开的浏览器）。"""
+    ver = http_json(args.endpoint, "/json/version", timeout=5)
+    cdp = CDP(ver["webSocketDebuggerUrl"])
+    try:
+        r = cdp.call("Browser.close", {}, timeout=10)
+    finally:
+        cdp.close()
+    # 等 CDP 端口真正关闭（最多 10s），避免紧接着的迁移/move 被文件锁拦住
+    for _ in range(20):
+        try:
+            http_json(args.endpoint, "/json/version", timeout=1)
+        except Exception:
+            break
+        time.sleep(0.5)
+    _json_out({"ok": "__err__" not in r, "closed": "__err__" not in r,
+               "endpoint": args.endpoint})
+    return 0 if "__err__" not in r else 2
+
+
 def cmd_nav(args) -> int:
-    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=getattr(args, "new", False))
+    me = _owner_arg(args)
+    cdp, sid, tid, created, owner = open_session(
+        args.endpoint, args.tab, create=getattr(args, "new", False), owner=me)
     try:
         nav = cdp.call("Page.navigate", {"url": args.url}, sid, timeout=70)
         nav_err = nav.get("__err__") or nav.get("errorText")
         state = wait_ready(cdp, sid) if not nav_err else "aborted"
         title = cdp.js(sid, "document.title") or ""
         href = cdp.js(sid, "location.href") or ""
-        rec = {"ok": not nav_err, "targetId": tid, "created": created,
+        rec = {"ok": not nav_err, "owner": owner, "targetId": tid, "created": created,
                "readyState": state, "title": title[:120], "url": href[:200]}
         if nav.get("errorText"):  # 网络层失败时唯一可靠的原因（chrome-error:// 页读不到文本）
             rec["errorText"] = nav["errorText"]
@@ -322,7 +347,7 @@ def cmd_nav(args) -> int:
         _json_out(rec)
         return 0 if rec["ok"] else 2
     finally:
-        close_session(cdp, tid, getattr(args, "close", False), args.endpoint)
+        close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
 
 def cmd_eval(args) -> int:
@@ -333,20 +358,21 @@ def cmd_eval(args) -> int:
     if not expr:
         _json_out({"ok": False, "error": "empty expression"})
         return 2
-    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=getattr(args, "new", False))
+    cdp, sid, tid, created, owner = open_session(
+        args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
     try:
         r = cdp.call("Runtime.evaluate",
                      {"expression": expr, "awaitPromise": True, "returnByValue": True},
                      sid, timeout=args.timeout)
         if "__err__" in r:
-            _json_out({"ok": False, "error": r["__err__"]})
+            _json_out({"ok": False, "owner": owner, "error": r["__err__"]})
             return 2
         res = r.get("result", {})
-        _json_out({"ok": True, "targetId": tid, "type": res.get("type"),
+        _json_out({"ok": True, "owner": owner, "targetId": tid, "type": res.get("type"),
                    "value": res.get("value"), "description": res.get("description")})
         return 0
     finally:
-        close_session(cdp, tid, getattr(args, "close", False), args.endpoint)
+        close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
 
 FETCH_JS = r"""
@@ -367,7 +393,8 @@ FETCH_JS = r"""
 
 
 def cmd_fetch(args) -> int:
-    cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=getattr(args, "new", False))
+    cdp, sid, tid, created, owner = open_session(
+        args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
     try:
         if args.nav:
             cdp.call("Page.navigate", {"url": args.nav}, sid, timeout=70)
@@ -379,10 +406,10 @@ def cmd_fetch(args) -> int:
         except Exception:
             d = {"err": f"bad json: {str(v)[:120]}"}
         if d.get("err"):
-            _json_out({"ok": False, "error": d["err"]})
+            _json_out({"ok": False, "owner": owner, "error": d["err"]})
             return 2
         data = base64.b64decode(d.get("b64") or "")
-        meta = {"ok": True, "targetId": tid, "http_status": d.get("s"),
+        meta = {"ok": True, "owner": owner, "targetId": tid, "http_status": d.get("s"),
                 "content_type": d.get("ct"), "bytes": len(data)}
         if data[:4] != b"%PDF":
             meta["ok"] = False
@@ -399,7 +426,7 @@ def cmd_fetch(args) -> int:
         _json_out(meta)
         return 0
     finally:
-        close_session(cdp, tid, getattr(args, "close", False), args.endpoint)
+        close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
 
 ILLEGAL_NAME_CHARS = '<>:"|?*'
@@ -551,9 +578,10 @@ def cmd_harvest(args) -> int:
     default_name = (re.sub(r"[^0-9A-Za-z._-]+", "_", args.url.split("?")[0])[-60:] or "download") + ".pdf"
     name = sanitize_name(args.name, default_name) if args.name else default_name
     stash = tempfile.mkdtemp(prefix="pi-cdp-stash-")
-    cdp = sid = tid = created = None
+    cdp = sid = tid = created = owner = None
     try:
-        cdp, sid, tid, created = open_session(args.endpoint, args.tab, create=getattr(args, "new", False))
+        cdp, sid, tid, created, owner = open_session(
+            args.endpoint, args.tab, create=getattr(args, "new", False), owner=_owner_arg(args))
         # 顺序是硬的：必须在任何会触发下载的动作之前设好下载目录。
         # 直链 PDF 的 Page.navigate 会立刻返回 isDownload=True 并落盘，
         # 若先导航再 setDownloadBehavior，文件已进默认 Downloads，
@@ -577,7 +605,7 @@ def cmd_harvest(args) -> int:
             cdp.js(sid, js, timeout=20)
         url_base = os.path.basename(args.url.split("?")[0]) or ""
         prefer = [x for x in (name, url_base) if x]
-        rec = {"targetId": tid, "readyState": state,
+        rec = {"owner": owner, "targetId": tid, "readyState": state,
                "navigate_isDownload": bool(nav.get("isDownload")),
                "out_dir": out_dir, "maxBytes": max_bytes,
                "staged": True, "atomic": False, "delivered": None}
@@ -657,7 +685,7 @@ def cmd_harvest(args) -> int:
             pass
         shutil.rmtree(stash, ignore_errors=True)
         if cdp is not None:
-            close_session(cdp, tid, getattr(args, "close", False), args.endpoint)
+            close_session(cdp, tid, getattr(args, "close", False), args.endpoint, owner)
 
 
 def cmd_check(args) -> int:
@@ -695,20 +723,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="零外部框架的 CDP 小工具（依赖 websocket-client）")
     ap.add_argument("--endpoint", default=os.environ.get("BROWSER_CDP", DEFAULT_ENDPOINT),
                     help=f"CDP HTTP 端点，默认 {DEFAULT_ENDPOINT}")
+    # --owner 统一挂在每个子命令上（MCP 层直接构造 Namespace，也走同一个值）
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--owner", default=None,
+                        help="标签页归属（多 agent 隔离用），默认取 BROWSER_OWNER 或 default")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("doctor", help="探活：CDP / 17890 / 直连").set_defaults(func=cmd_doctor)
+    sub.add_parser("doctor", parents=[common],
+                   help="探活：CDP / 17890 / 直连").set_defaults(func=cmd_doctor)
 
-    sub.add_parser("tabs", help="列目标页").set_defaults(func=cmd_tabs)
+    sub.add_parser("tabs", parents=[common], help="列目标页（带 owner）").set_defaults(func=cmd_tabs)
 
-    p = sub.add_parser("nav", help="导航（默认复用工作页，没有才新开）")
+    sub.add_parser("quit", parents=[common],
+                   help="优雅关掉整个调试浏览器").set_defaults(func=cmd_quit)
+
+    p = sub.add_parser("nav", parents=[common], help="导航（默认复用自己名下页，没有才新开）")
     p.add_argument("url")
-    p.add_argument("--tab", help="指定 targetId")
+    p.add_argument("--tab", help="指定 targetId（显式指定即接管归属）")
     p.add_argument("--new", action="store_true", help="强制新开一个标签")
     p.add_argument("--close", action="store_true", help="干完关掉这个标签")
     p.set_defaults(func=cmd_nav)
 
-    p = sub.add_parser("eval", help="页面内求值")
+    p = sub.add_parser("eval", parents=[common], help="页面内求值")
     p.add_argument("expr", nargs="?", default="")
     p.add_argument("--file", help="从文件读 JS")
     p.add_argument("--tab")
@@ -717,7 +753,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=60)
     p.set_defaults(func=cmd_eval)
 
-    p = sub.add_parser("fetch", help="页面内 fetch 取字节（同源、带 cookie）")
+    p = sub.add_parser("fetch", parents=[common], help="页面内 fetch 取字节（同源、带 cookie）")
     p.add_argument("url")
     p.add_argument("--out", help="保存路径（.pdf）")
     p.add_argument("--nav", help="先导航到这个落地页，再发起 fetch")
@@ -727,7 +763,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=120)
     p.set_defaults(func=cmd_fetch)
 
-    p = sub.add_parser("harvest", help="真导航 + <a download> 浏览器原生下载（暂存→校验→原子交付）")
+    p = sub.add_parser("harvest", parents=[common],
+                       help="真导航 + <a download> 浏览器原生下载（暂存→校验→原子交付）")
     p.add_argument("url")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--name")
@@ -740,11 +777,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=90, help="等下载落盘的总秒数")
     p.set_defaults(func=cmd_harvest)
 
-    p = sub.add_parser("close", help="关掉工作页（清掉记住的 targetId）")
-    p.add_argument("--tab", help="指定要关的 targetId，默认关工作页")
+    p = sub.add_parser("close", parents=[common], help="关掉自己的工作页（清掉记住的 targetId）")
+    p.add_argument("--tab", help="指定要关的 targetId，默认关自己的工作页")
     p.set_defaults(func=cmd_close)
 
-    p = sub.add_parser("check", help="校验已落盘 PDF")
+    p = sub.add_parser("check", parents=[common], help="校验已落盘 PDF")
     p.add_argument("files", nargs="+")
     p.set_defaults(func=cmd_check)
 

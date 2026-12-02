@@ -10,7 +10,8 @@
   B. 两个引擎的 config.json、PAC、启动器
   C. browser_cdp.py doctor
   D. 纯函数：文件名消毒 / 魔数 / 只读 4 KB / sha256 / 体积闸
-  E. 行为（需 CDP）：本地 HTTP 服务 + 暂存→校验→原子交付 + 超限中止
+  E. owner 归属：消毒 / 端点 slug / 工作页读写 / 端点锁互斥
+  F. 行为（需 CDP）：本地 HTTP 服务 + 暂存→校验→原子交付 + 超限中止
 """
 from __future__ import annotations
 
@@ -116,6 +117,9 @@ def check_compile() -> None:
     files = [
         HERE / "debug_browser.py",
         HERE / "browser_cdp.py",
+        HERE / "browser_owner.py",
+        HERE / "mcp_server.py",
+        HERE / "smoke.py",
         HERE / "chrome" / "debug_browser.py",
     ]
     for extra in ("agent-control/service_ctl.py", "agent-control/daemon.py"):
@@ -269,13 +273,14 @@ def check_harvest_fake() -> None:
     def harvest(payload: bytes, out_dir: str, max_bytes: int, name: str = "x.pdf") -> tuple[int, dict]:
         fake = FakeCDP(payload)
         old_open, old_close = B.open_session, B.close_session
-        B.open_session = lambda *a, **k: (fake, "sid", "tid", False)
+        B.open_session = lambda *a, **k: (fake, "sid", "tid", False, "smoke")
         B.close_session = lambda *a, **k: None
         buf = io.StringIO()
         try:
             args = argparse.Namespace(url="http://127.0.0.1/fake", out_dir=out_dir, name=name,
                                       tab=None, keep=False, settle=0.05, timeout=10,
-                                      max_bytes=max_bytes, endpoint="http://127.0.0.1:9225")
+                                      max_bytes=max_bytes, endpoint="http://127.0.0.1:9225",
+                                      owner=None, new=False, close_after=False, close=False)
             with contextlib.redirect_stdout(buf):
                 code = B.cmd_harvest(args)
         finally:
@@ -357,12 +362,66 @@ def check_harvest_behaviour(doctor: dict) -> None:
             f"暂存目录已清理（残留 {sorted(stash_after - stash_before)}）")
 
 
+def check_owner() -> None:
+    """owner 归属：消毒、slug、读写隔离、端点锁，全都不需要浏览器。"""
+    import browser_owner as O
+
+    cases = {"pi": "pi", "my agent": "my_agent", "a/b\\c": "a_b_c", "": "default", "..": None}
+    bad = []
+    for k, want in cases.items():
+        got = O.normalize_owner(k)
+        if want is None:
+            if not got.startswith("owner-"):
+                bad.append(f"{k!r}->{got!r}")
+        elif got != want:
+            bad.append(f"{k!r}->{got!r}")
+    add("PASS" if not bad else "FAIL", f"owner 消毒 {len(cases)} 例" + ("" if not bad else f"：{bad}"))
+    add("PASS" if O.normalize_owner("..") not in (".", "..", "") else "FAIL",
+        f"owner 不会是纯点号（{O.normalize_owner('..')}）")
+    add("PASS" if O.endpoint_slug("http://127.0.0.1:9225") == "127.0.0.1_9225" else "FAIL",
+        f"端点 slug 无非法字符（{O.endpoint_slug('http://127.0.0.1:9225')}）")
+
+    d = tempfile.mkdtemp(prefix="smoke-owner-")
+    old = os.environ.get("BROWSER_STATE_DIR")
+    os.environ["BROWSER_STATE_DIR"] = d
+    ep = "http://127.0.0.1:9225"
+    try:
+        O.write_worktab(ep, "tid-a", "pa")
+        O.write_worktab(ep, "tid-b", "pb")
+        add("PASS" if O.read_worktab(ep, "pa") == "tid-a" else "FAIL", "owner 工作页各管各的")
+        add("PASS" if O.list_owners(ep) == {"pa": "tid-a", "pb": "tid-b"} else "FAIL",
+            f"list_owners 能查出全部归属（{O.list_owners(ep)}）")
+        O.write_worktab(ep, None, "pa")
+        add("PASS" if O.read_worktab(ep, "pa") is None and "pa" not in O.list_owners(ep) else "FAIL",
+            "清工作页只清自己的")
+        f = O._owner_file(ep, "..")
+        add("PASS" if os.path.dirname(f) == os.path.join(d, "owners", O.endpoint_slug(ep))
+            and f.endswith(".json") else "FAIL", f"状态文件没跑出 owner 目录（{f}）")
+        try:
+            with O.endpoint_lock(ep, timeout=0.4):
+                with O.endpoint_lock(ep, timeout=0.4):
+                    pass
+            add("FAIL", "端点锁应该互斥")
+        except O.OwnerLockTimeout:
+            add("PASS", "端点锁互斥（第二个拿不到会超时）")
+        with O.endpoint_lock(ep, timeout=0.4):
+            pass
+        add("PASS", "解锁后能再拿到")
+    finally:
+        if old is None:
+            os.environ.pop("BROWSER_STATE_DIR", None)
+        else:
+            os.environ["BROWSER_STATE_DIR"] = old
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main() -> int:
     check_compile()
     check_configs()
     check_pac_and_launchers()
     doctor = check_doctor()
     check_pure()
+    check_owner()
     check_harvest_fake()
     check_harvest_behaviour(doctor)
 

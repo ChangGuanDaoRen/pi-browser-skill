@@ -1,92 +1,94 @@
-# pi-browser-skill
+# agent-browser — 受控调试浏览器（CDP + MCP）
 
-给 [pi](https://pi.dev) 用的**受控调试浏览器**：一个独立 profile、一个 CDP 端口，Edge 与 Chrome 共用一套编排器。
-纯 Python 标准库 + 一个 `websocket-client`。
+给 agent 用的**受控调试浏览器**：Edge 与 Chrome 共用一套编排器，独立 profile、独立调试端口，通过 CDP 操作，并以 **MCP stdio 服务**暴露给多个 agent。
 
-## 它解决什么问题
+配套 skill 只是指针：`~/.pi/agent/skills/browser/SKILL.md`（pi 启动时加载）。
 
-- **独立 profile**：不碰你日常浏览器的登录态；Chrome 136+ 也不允许在默认 profile 上开 CDP。
-- **一个编排器管两个引擎**：`debug_browser.py` 是唯一实现，`chrome/debug_browser.py` 只是 20 行垫片。
-- **一句话启动**：双击 `.vbs` → 起浏览器 → 等 CDP → 写日志。
-- **CLI 操作**：`browser_cdp.py` 提供 `doctor / tabs / nav / eval / fetch / harvest / check`，比手搓 websocket 快。
-- **代理可降级**：有 PAC（8767）就用 PAC；没有就退回 `--proxy-server`；再没有就直连，并在日志里写明。
+## 来源
 
-## 安装
-
-```bat
-git clone https://github.com/ChangGuanDaoRen/pi-browser-skill "%USERPROFILE%\.pi\agent\skills\browser"
-pip install websocket-client
-```
-
-pi 启动时会把这个目录识别成一个 skill（`SKILL.md` 里的 description 决定何时加载）。
-
-## 配置
-
-两个引擎各一份 `config.json`：
-
-| 字段 | 说明 |
+| 项 | 值 |
 |---|---|
-| `name` | 引擎标识（`edge-debug` / `chrome-debug`） |
-| `browser_exe` | 浏览器可执行文件路径 |
-| `cdp_port` | CDP 端口，Edge 用 9225，Chrome 用 9235 |
-| `pac_url` / `pac_port` | 可选的分流 PAC；不可用会自动降级 |
-| `proxy_server` | 降级时用的 HTTP 代理，例如 `127.0.0.1:17890` |
+| 上游 | https://github.com/ChangGuanDaoRen/pi-browser-skill （自研，原放 `~/.pi/agent/skills/browser`） |
+| 迁移 | 2026-12-02 移到 `C:\tools` 统一管理，并改造为 MCP 服务 + 多 owner 标签隔离 |
+| 许可证 | MIT（见 `LICENSE`） |
+| 依赖 | Python 3（仅标准库 + `websocket-client`）、Edge 或 Chrome |
 
-profile 默认放在 `~/.pi/agent/browser-profiles/<engine>`，可以用 `user_data_dir` 覆盖。
+## 布局
 
-## 用法
+| 路径 | 作用 |
+|---|---|
+| `mcp_server.py` | **MCP stdio 服务**（agent 的唯一入口，工具：doctor/launch/tabs/nav/eval/fetch/harvest/check/close/quit） |
+| `browser_cdp.py` | CDP CLI（MCP 与手工调试共用同一份实现） |
+| `browser_owner.py` | owner 标签归属与端点锁 |
+| `debug_browser.py` | 启动器（起浏览器、选 PAC/代理、等 CDP、写 `start.log`） |
+| `chrome/debug_browser.py` | Chrome 垫片：设 `BROWSER_ENGINE=chrome` 后转调上面的实现 |
+| `config.json` / `chrome/config.json` | 浏览器路径、CDP 端口（9225/9235）、PAC、代理串 |
+| `profiles/edge` `profiles/chrome` | 两套登录态，**独立于日常浏览器**，删掉等于所有登录重来 |
+| `proxy.pac` | 分流策略副本；运行期 PAC 由 `C:\tools\proxy` 的 8767 提供 |
+| `启动调试浏览器-*.vbs` | 双击入口（`C:\可执行\Edge调试.lnk` / `Chrome调试.lnk` 指向这里） |
+| `start.log` | 每次启动的检查与降级记录 |
+| `smoke.py` | 自检（静态 + 假 CDP 行为 + 真机行为） |
 
-```bat
-:: 启动（会打开一个浏览器窗口）
-wscript "启动调试浏览器-Edge.vbs"
-wscript "启动调试浏览器-Chrome.vbs"
+## 注册为 MCP（pi）
 
-:: 或者直接跑
-python debug_browser.py launch
-python chrome\debug_browser.py launch
+`~/.pi/agent/mcp.json`：
 
-:: 诊断
-python debug_browser.py doctor
-python browser_cdp.py doctor
-
-:: 操作
-python browser_cdp.py tabs
-python browser_cdp.py nav https://example.com
-python browser_cdp.py eval "document.title"
-python browser_cdp.py fetch https://example.com/api --out out.bin
-python browser_cdp.py harvest https://example.com/file.pdf --out-dir .\downloads
-python browser_cdp.py harvest https://example.com/big.zip --out-dir .\downloads --max-bytes 8388608
+```json
+"browser": {
+  "command": "C:/Users/ChangGuanDaoRen/scoop/apps/python313/current/python.exe",
+  "args": ["C:/tools/agent-browser/mcp_server.py"],
+  "exposure": "direct",
+  "timeout": 300,
+  "description": "受控调试浏览器（Edge/Chrome + CDP）：开页、读页、点填、下载"
+}
 ```
 
-Chrome 引擎用 `--endpoint http://127.0.0.1:9235` 指定端口。
+其它 agent 只要支持 stdio MCP，用同样的 command/args 接即可。
 
-### 标签页纪律
+## 多 agent 怎么不打架
 
-默认复用上次的工作页（`~/.pi/agent/browser-worktab.json` 记着它的 id），没有才复用当前已有页，
-再没有才新建。`--new` 强制新开，`--close` 干完关掉，`close` 子命令单独收尾。
-同一件事只占一个标签，不会越开越多。
+- 每个 agent 连进来时自报 `clientInfo.name`，它就是自己的 **owner**，工具参数里也可显式传 `owner`。
+- 选页顺序：**自己名下的工作页** → 没人认领的页 → 新建。别的 owner 的页不会被顶掉。
+- 归属状态在 `%USERPROFILE%\browser-state\owners\<端点>\<owner>.json`；同名 owner 的并发调用靠端点锁排队（30 秒超时）。
+- `--tab <id>` 显式指定即接管该页归属。`close` 只关自己名下的页。
 
-### harvest 的落盘保证
+## 手工 CLI
 
-- 浏览器先下到系统临时目录的 `pi-cdp-stash-*`，不直接写目标目录。
-- 落盘后校验：头 4096 字节魔数 + 流式 sha256；HTML 风控页、空文件、未知类型都拒绝。
-- `--max-bytes` 默认 64 MB，边下边量，超限立即中止并清空暂存。
-- 交付用同卷 `os.replace`；跨卷先写 `.pi-part-*` 再 rename，失败不留半成品。
-- `--name` 会消毒（取末段、剥非法字符、去首尾点、限长 120），`..\..\x.pdf` 只剩 `x.pdf`。
+```bat
+python browser_cdp.py doctor
+python browser_cdp.py tabs
+python browser_cdp.py nav https://example.com --new
+python browser_cdp.py eval "document.title"
+python browser_cdp.py fetch https://example.com/a.pdf --out a.pdf
+python browser_cdp.py harvest https://example.com/big.zip --out-dir .\dl --max-bytes 8388608
+python browser_cdp.py close
+python browser_cdp.py quit
+```
 
-## 依赖
+`python debug_browser.py launch` / `wscript 启动调试浏览器-Edge.vbs`，Chrome 把 `debug_browser.py` 换 `chrome\debug_browser.py`。
 
-- Windows（用了 `ctypes`/`winreg` 的少量 Windows 分支；其他平台未验证）
-- Python 3.10+
-- `websocket-client`（只有 `browser_cdp.py` 的 CDP 命令需要；`doctor` 不需要）
+## 下载落盘规则（harvest）
 
-## 显式的不做
+暂存到系统临时目录的 `pi-cdp-stash-*` → 校验大小/头 4096 字节魔数/流式 sha256 → 体积闸（`--max-bytes`，默认 64 MB）→ 同卷 `os.replace` 原子交付，跨卷写 `.pi-part-*` 再 rename。HTML 中间页、空文件、未知类型一律拒绝，失败时目标目录没有半成品。
 
-- 不杀任何已有进程：端口被占只报错，让你自己关。
-- 不改系统代理、不动注册表。
-- 不内置授权卡/守护进程（早期版本有，已移除；权限交给宿主 agent 的确认机制）。
-- 不传 `--remote-allow-origins=*`：CDP 能执行任意 JS、读带登录态的页面，通配 Origin 等于把它开放给任意网页源。
+## 更新
 
-## 许可
+```
+cd C:\tools\agent-browser && git pull
+python smoke.py
+```
 
-MIT，见 `LICENSE`。
+改过 `debug_browser.py`、`proxy.pac` 或端口后必须跑一遍 `smoke.py`，并在 `start.log` 里看有没有 WARNING。
+
+## 卸载
+
+1. 关掉调试浏览器窗口（或 `python browser_cdp.py quit`）。
+2. 从 `~/.pi/agent/mcp.json` 删掉 `browser` 条目并 `/reload`。
+3. 删掉本目录；删掉 `%USERPROFILE%\browser-state`；删掉 `C:\可执行\Edge调试.lnk`、`Chrome调试.lnk`。
+4. 想保住登录态就把 `profiles\` 先复制出去。
+
+## 纪律
+
+- 不要杀用户手动启动的浏览器或代理内核；端口被占只报错。
+- 出网判定用 `doctor`，别用 curl（本机没有 IPv6 出口，curl 会先空转 20 秒）。
+- 纯文本抓取优先 `web-search` skill，浏览器只用于登录态 / 点击填表 / 下载。

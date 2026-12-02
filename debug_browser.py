@@ -70,8 +70,9 @@ if not os.path.isdir(ENGINE_DIR):
 with open(os.path.join(ENGINE_DIR, 'config.json'), 'r', encoding='utf-8') as _f:
     CFG = json.load(_f)
 
-# profile 统一放到 ~/.pi/agent/browser-profiles/<engine>，不跟着脚本目录走
-_DEFAULT_PROFILE = os.path.join(os.path.expanduser('~'), '.pi', 'agent', 'browser-profiles', ENGINE)
+# profile 跟着工具走：C:\tools\agent-browser\profiles\<engine>
+# （2026-12-02 从 ~/.pi/agent/browser-profiles 迁出，工具不再绑定 pi）
+_DEFAULT_PROFILE = os.path.join(ROOT, 'profiles', ENGINE)
 PROFILE = CFG.get('user_data_dir') or _DEFAULT_PROFILE
 PAC_FILE = os.path.join(ENGINE_DIR, 'proxy.pac')
 LOG = os.path.join(ENGINE_DIR, 'start.log')
