@@ -182,6 +182,7 @@ def open_session(endpoint: str, target_id: str | None, create: bool,
     create=True 才强制新建（--new）。显式给 target_id 则直接接管归属。
     """
     owner = _owner.normalize_owner(owner or _owner.current_owner())
+    prev_remembered = _owner.read_worktab(endpoint, owner)
     with _owner.endpoint_lock(endpoint):
         ver = http_json(endpoint, "/json/version")
         cdp = CDP(ver["webSocketDebuggerUrl"])
@@ -212,6 +213,9 @@ def open_session(endpoint: str, target_id: str | None, create: bool,
         cdp.call("Page.enable", {}, sid)
         cdp.call("Runtime.enable", {}, sid)
         _owner.write_worktab(endpoint, target_id, owner)
+        # --new 造的是临时页：记一下原来那一页，--close 时还原，
+        # 免得「开临时页取一次东西」把 owner 自己的工作页记录冲掉。
+        cdp.prev_worktab = prev_remembered if created and prev_remembered != target_id else None
     return cdp, sid, target_id, created, owner
 
 
@@ -224,7 +228,11 @@ def close_session(cdp: CDP, target_id: str, close_tab: bool = False,
         except Exception:
             pass
         if endpoint:
-            _owner.write_worktab(endpoint, None, owner)
+            prev = getattr(cdp, "prev_worktab", None)
+            if prev:
+                _owner.write_worktab(endpoint, prev, owner)
+            elif _owner.read_worktab(endpoint, owner) == target_id:
+                _owner.write_worktab(endpoint, None, owner)
     cdp.close()
 
 
@@ -299,7 +307,8 @@ def cmd_close(args) -> int:
     cdp, sid, tid, created, owner = open_session(args.endpoint, target, create=False, owner=me)
     try:
         r = cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
-        _owner.write_worktab(args.endpoint, None, owner)
+        if _owner.read_worktab(args.endpoint, owner) == tid:
+            _owner.write_worktab(args.endpoint, None, owner)
         _json_out({"ok": "__err__" not in r, "owner": owner, "closed": tid})
         return 0 if "__err__" not in r else 2
     finally:
